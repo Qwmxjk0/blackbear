@@ -19,13 +19,19 @@ env:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    outputs:
+      registry_owner: ${{ steps.registry.outputs.owner }}
     steps:
+      - name: Resolve lowercase container registry owner
+        id: registry
+        run: echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - run: ./scripts/release/version-preflight.sh "$GITHUB_REF_NAME"
       - run: bash ./scripts/test/upgrade-contract.sh
+      - run: bash ./scripts/test/promotion-contract.sh
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -90,8 +96,9 @@ jobs:
           file: ${{ matrix.file }}
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:${{ env.RC_TAG }}
+          tags: ghcr.io/${{ needs.verify.outputs.registry_owner }}/${{ matrix.image }}:${{ env.RC_TAG }}
           labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.title=${{ matrix.image }}
             org.opencontainers.image.description=Blackbear database observability preview candidate
             org.opencontainers.image.revision=${{ github.sha }}
@@ -120,7 +127,7 @@ jobs:
       - run: ./scripts/test/mssql-version-matrix.sh
 
   release-pack-acceptance:
-    needs: [package-rc, images-rc]
+    needs: [verify, package-rc, images-rc]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -140,21 +147,21 @@ jobs:
         env:
           BLACKBEAR_RELEASE_TEST_TAG: ${{ github.ref_name }}
           BLACKBEAR_RELEASE_TEST_ARCHIVE: ${{ github.workspace }}/dist/${{ env.RELEASE_ARCHIVE_NAME }}.tar.gz
-          BLACKBEAR_RELEASE_TEST_NODE_IMAGE: ghcr.io/${{ github.repository_owner }}/blackbear-node
-          BLACKBEAR_RELEASE_TEST_WEB_IMAGE: ghcr.io/${{ github.repository_owner }}/blackbear-web
+          BLACKBEAR_RELEASE_TEST_NODE_IMAGE: ghcr.io/${{ needs.verify.outputs.registry_owner }}/blackbear-node
+          BLACKBEAR_RELEASE_TEST_WEB_IMAGE: ghcr.io/${{ needs.verify.outputs.registry_owner }}/blackbear-web
           BLACKBEAR_RELEASE_TEST_IMAGE_VERSION: ${{ env.RC_TAG }}
         run: ./scripts/test/release-pack-smoke.sh
       - name: Test backup, restore failure safety, and upgrade mechanics
         env:
           BLACKBEAR_RELEASE_TEST_TAG: ${{ github.ref_name }}
           BLACKBEAR_RELEASE_TEST_ARCHIVE: ${{ github.workspace }}/dist/${{ env.RELEASE_ARCHIVE_NAME }}.tar.gz
-          BLACKBEAR_RELEASE_TEST_NODE_IMAGE: ghcr.io/${{ github.repository_owner }}/blackbear-node
-          BLACKBEAR_RELEASE_TEST_WEB_IMAGE: ghcr.io/${{ github.repository_owner }}/blackbear-web
+          BLACKBEAR_RELEASE_TEST_NODE_IMAGE: ghcr.io/${{ needs.verify.outputs.registry_owner }}/blackbear-node
+          BLACKBEAR_RELEASE_TEST_WEB_IMAGE: ghcr.io/${{ needs.verify.outputs.registry_owner }}/blackbear-web
           BLACKBEAR_RELEASE_TEST_IMAGE_VERSION: ${{ env.RC_TAG }}
         run: ./scripts/test/backup-restore-smoke.sh
 
   mssql-data-path:
-    needs: [package-rc, images-rc]
+    needs: [verify, package-rc, images-rc]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -175,14 +182,14 @@ jobs:
         env:
           BLACKBEAR_E2E_RELEASE_TAG: ${{ github.ref_name }}
           BLACKBEAR_E2E_RELEASE_ARCHIVE: ${{ github.workspace }}/dist/${{ env.RELEASE_ARCHIVE_NAME }}.tar.gz
-          BLACKBEAR_E2E_NODE_IMAGE: ghcr.io/${{ github.repository_owner }}/blackbear-node
-          BLACKBEAR_E2E_WEB_IMAGE: ghcr.io/${{ github.repository_owner }}/blackbear-web
+          BLACKBEAR_E2E_NODE_IMAGE: ghcr.io/${{ needs.verify.outputs.registry_owner }}/blackbear-node
+          BLACKBEAR_E2E_WEB_IMAGE: ghcr.io/${{ needs.verify.outputs.registry_owner }}/blackbear-web
           BLACKBEAR_E2E_IMAGE_VERSION: ${{ env.RC_TAG }}
           BLACKBEAR_E2E_SKIP_BUILD: "true"
         run: ./scripts/test/mssql-data-path.sh
 
   postgres-data-path:
-    needs: [package-rc, images-rc]
+    needs: [verify, package-rc, images-rc]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -203,8 +210,8 @@ jobs:
         env:
           BLACKBEAR_E2E_RELEASE_TAG: ${{ github.ref_name }}
           BLACKBEAR_E2E_RELEASE_ARCHIVE: ${{ github.workspace }}/dist/${{ env.RELEASE_ARCHIVE_NAME }}.tar.gz
-          BLACKBEAR_E2E_NODE_IMAGE: ghcr.io/${{ github.repository_owner }}/blackbear-node
-          BLACKBEAR_E2E_WEB_IMAGE: ghcr.io/${{ github.repository_owner }}/blackbear-web
+          BLACKBEAR_E2E_NODE_IMAGE: ghcr.io/${{ needs.verify.outputs.registry_owner }}/blackbear-node
+          BLACKBEAR_E2E_WEB_IMAGE: ghcr.io/${{ needs.verify.outputs.registry_owner }}/blackbear-web
           BLACKBEAR_E2E_IMAGE_VERSION: ${{ env.RC_TAG }}
           BLACKBEAR_E2E_SKIP_BUILD: "true"
         run: ./scripts/test/postgres-data-path.sh
@@ -212,7 +219,7 @@ jobs:
   promote-semver:
     # v0.2.0 is the fresh-install baseline of this repository. Future upgrades
     # need a new immutable baseline-to-candidate gate before claiming support.
-    needs: [postgres-matrix, mssql-matrix, release-pack-acceptance, mssql-data-path, postgres-data-path]
+    needs: [verify, postgres-matrix, mssql-matrix, release-pack-acceptance, mssql-data-path, postgres-data-path]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -226,11 +233,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Promote qualified manifests to immutable SemVer
+        env:
+          REGISTRY_OWNER: ${{ needs.verify.outputs.registry_owner }}
         run: |
           version="${GITHUB_REF_NAME#v}"
           ./scripts/release/promote-image-pair.sh \
-            "ghcr.io/${GITHUB_REPOSITORY_OWNER}/blackbear-node" \
-            "ghcr.io/${GITHUB_REPOSITORY_OWNER}/blackbear-web" \
+            "ghcr.io/${REGISTRY_OWNER}/blackbear-node" \
+            "ghcr.io/${REGISTRY_OWNER}/blackbear-web" \
             "$RC_TAG" "$version"
 
   github-release:
@@ -260,7 +269,7 @@ jobs:
           --prerelease
 
   promote-preview:
-    needs: github-release
+    needs: [verify, github-release]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -274,9 +283,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Move preview only after the GitHub release exists
+        env:
+          REGISTRY_OWNER: ${{ needs.verify.outputs.registry_owner }}
         run: |
           version="${GITHUB_REF_NAME#v}"
           ./scripts/release/promote-image-pair.sh \
-            "ghcr.io/${GITHUB_REPOSITORY_OWNER}/blackbear-node" \
-            "ghcr.io/${GITHUB_REPOSITORY_OWNER}/blackbear-web" \
+            "ghcr.io/${REGISTRY_OWNER}/blackbear-node" \
+            "ghcr.io/${REGISTRY_OWNER}/blackbear-web" \
             "$version" preview --allow-move

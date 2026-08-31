@@ -21,7 +21,8 @@ manifest_digest() {
 }
 
 preflight_image() {
-  local image="$1" source_ref="$image:$source_tag" target_ref="$image:$target_tag"
+  local image="$1"
+  local source_ref="$image:$source_tag" target_ref="$image:$target_tag"
   local source_raw source_digest target_digest
   source_raw="$(docker buildx imagetools inspect "$source_ref" --raw)"
   printf '%s' "$source_raw" | jq -e '
@@ -45,7 +46,8 @@ node_digest="$(preflight_image "$node_image")"
 web_digest="$(preflight_image "$web_image")"
 
 promote_captured() {
-  local image="$1" digest="$2" target_ref="$image:$target_tag" current_digest=""
+  local image="$1" digest="$2"
+  local target_ref="$image:$target_tag" current_digest=""
   if docker buildx imagetools inspect "$target_ref" >/dev/null 2>&1; then
     current_digest="$(manifest_digest "$target_ref")"
   fi

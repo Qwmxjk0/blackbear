@@ -27,6 +27,7 @@ while IFS= read -r -d '' script; do
   bash -n "${script}"
 done < <(find scripts -type f -name '*.sh' -print0)
 bash ./scripts/test/upgrade-contract.sh
+bash ./scripts/test/promotion-contract.sh
 
 echo "[8/9] Checking extracted release-pack parity"
 ./scripts/test/release-pack-structure.sh
