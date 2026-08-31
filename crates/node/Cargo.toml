@@ -1,0 +1,28 @@
+[package]
+name = "blackbear-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+blackbear-api = { path = "../api" }
+blackbear-auth = { path = "../auth" }
+blackbear-collector = { path = "../collector" }
+blackbear-connector-sdk = { path = "../connector-sdk" }
+blackbear-connector-mssql = { path = "../connector-mssql" }
+blackbear-connector-postgres = { path = "../connector-postgres" }
+blackbear-core-domain = { path = "../core-domain" }
+blackbear-outbox = { path = "../outbox" }
+blackbear-telemetry-store = { path = "../telemetry-store" }
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "blackbear-connector-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+blackbear-core-domain = { path = "../core-domain" }
+chrono.workspace = true
+serde.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">Monochrome geometric black bear head</title>
+  <desc id="desc">A one-color geometric black bear head with transparent facial cutouts.</desc>
+
+  <defs>
+    <mask id="bear-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="black"/>
+      <path fill="white" d="M256 54 215 66 178 88 158 62 121 43 82 48 51 72 34 108 38 147 58 178 83 194 66 242 69 306 92 365 132 414 184 450 229 469 256 496 283 469 328 450 380 414 420 365 443 306 446 242 429 194 454 178 474 147 478 108 461 72 430 48 391 43 354 62 334 88 297 66Z"/>
+      <path fill="black" d="m75 108 17-27 30-10 27 14 14 29-40-18-31 16-19 36Z"/>
+      <path fill="black" d="m437 108-17-27-30-10-27 14-14 29 40-18 31 16 19 36Z"/>
+      <path fill="black" d="m143 245 47-20 43 17-30 17-35-1Z"/>
+      <path fill="black" d="m369 245-47-20-43 17 30 17 35-1Z"/>
+      <path fill="black" d="M205 335c8-35 25-51 51-51s43 16 51 51l-15 43-36 22-36-22Z"/>
+    </mask>
+  </defs>
+
+  <rect width="512" height="512" fill="currentColor" mask="url(#bear-mask)"/>
+  <path fill="currentColor" d="m219 326 15-17h44l15 17-10 25-27 16-27-16Z"/>
+  <path d="M256 365v25m0 0-25 14m25-14 25 14" fill="none" stroke="currentColor" stroke-width="12" stroke-linecap="square" stroke-linejoin="miter"/>
+</svg>

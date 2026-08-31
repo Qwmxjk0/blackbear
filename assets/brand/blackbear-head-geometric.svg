@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">Geometric black bear head</title>
+  <desc id="desc">A symmetrical black bear head built from bold angular vector planes.</desc>
+
+  <defs>
+    <path id="bear-silhouette" d="M256 54 215 66 178 88 158 62 121 43 82 48 51 72 34 108 38 147 58 178 83 194 66 242 69 306 92 365 132 414 184 450 229 469 256 496 283 469 328 450 380 414 420 365 443 306 446 242 429 194 454 178 474 147 478 108 461 72 430 48 391 43 354 62 334 88 297 66Z"/>
+    <mask id="face-cutouts" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <use href="#bear-silhouette" fill="white"/>
+      <path fill="black" d="m75 108 17-27 30-10 27 14 14 29-40-18-31 16-19 36Z"/>
+      <path fill="black" d="m437 108-17-27-30-10-27 14-14 29 40-18 31 16 19 36Z"/>
+      <path fill="black" d="m148 247 43-18 42 14-31 13-34 1Z"/>
+      <path fill="black" d="m364 247-43-18-42 14 31 13 34 1Z"/>
+    </mask>
+  </defs>
+
+  <g mask="url(#face-cutouts)">
+    <use href="#bear-silhouette" fill="#0A0C0D"/>
+
+    <!-- Mirrored side planes keep the mark mechanically balanced. -->
+    <g id="left-planes">
+      <path fill="#202629" d="m51 72 70-29 57 45-43 35-77 55-20-31-4-39Z"/>
+      <path fill="#171B1D" d="m58 178 77-55 43-35 8 91-43 59-79 4 19-48Z"/>
+      <path fill="#242A2D" d="m64 242 79-4 25 39-45 52-54-23Z"/>
+      <path fill="#15191B" d="m69 306 54 23 29 64-20 21-40-49Z"/>
+      <path fill="#262D30" d="m123 329 58 14 35 78-32 29-52-36 20-21Z"/>
+      <path fill="#1B2022" d="m143 238 43-59 70 24-23 40-65 34Z"/>
+      <path fill="#111416" d="m168 277 65-34 23 49-45 55-88-18Z"/>
+      <path fill="#30383C" d="m123 329 88 18 18 72-13 2-35-78Z"/>
+      <path fill="#14181A" d="m184 450 32-29 40 32-27 16Z"/>
+    </g>
+    <use href="#left-planes" transform="translate(512 0) scale(-1 1)"/>
+
+    <path fill="#121618" d="m178 88 37-22 41-12 41 12 37 22-21 65-57 50-57-50Z"/>
+    <path fill="#1C2224" d="m186 179 70-26 70 26-70 24Z"/>
+    <path fill="#0E1112" d="m233 243 23-40 23 40-23 49Z"/>
+
+    <!-- Broad muzzle planes keep the bear recognizable at small sizes. -->
+    <path fill="#343C40" d="m211 347 45-55 45 55-12 64-33 42-33-42Z"/>
+    <path fill="#242A2D" d="m152 393 59-46 12 64-7 10-35-78Z"/>
+    <path fill="#242A2D" d="m360 393-59-46-12 64 7 10 35-78Z"/>
+  </g>
+
+  <!-- Nose and mouth sit above the planes as a clean focal point. -->
+  <path fill="#030404" d="m219 326 15-17h44l15 17-10 25-27 16-27-16Z"/>
+  <path d="M256 365v25m0 0-25 14m25-14 25 14" fill="none" stroke="#030404" stroke-width="12" stroke-linecap="square" stroke-linejoin="miter"/>
+</svg>

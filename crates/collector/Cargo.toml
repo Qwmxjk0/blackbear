@@ -1,0 +1,21 @@
+[package]
+name = "blackbear-collector"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+blackbear-connector-sdk = { path = "../connector-sdk" }
+blackbear-core-domain = { path = "../core-domain" }
+blackbear-processor = { path = "../processor" }
+blackbear-telemetry-store = { path = "../telemetry-store" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+chrono.workspace = true

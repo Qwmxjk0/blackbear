@@ -1,0 +1,45 @@
+/target/
+**/node_modules/
+**/dist/
+**/test-results/
+**/playwright-report/
+**/playwright/.cache/
+*.tsbuildinfo
+
+# Local runtime state and generated observability data
+/data/
+/backups/
+/exports/
+/logs/
+/coverage/
+*.log
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db-journal
+*.dump
+*.backup
+
+# Local configuration and credentials. Keep only sanitized examples.
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+config/blackbear.toml
+/secrets/
+*.key
+*.p12
+*.pfx
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+
+# Local tooling and operating-system state
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo

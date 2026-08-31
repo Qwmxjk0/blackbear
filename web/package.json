@@ -1,0 +1,15 @@
+{
+  "name": "blackbear-web",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "repository": "https://github.com/Qwmxjk0/blackbear",
+  "workspaces": [
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=@blackbear/community-console",
+    "build": "npm run build --workspace=@blackbear/community-console",
+    "typecheck": "npm run typecheck --workspace=@blackbear/community-console",
+    "test:e2e": "npm run test:e2e --workspace=@blackbear/community-console"
+  }
+}

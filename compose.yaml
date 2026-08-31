@@ -1,0 +1,199 @@
+name: blackbear
+
+services:
+  clickhouse:
+    image: ${CLICKHOUSE_IMAGE:-clickhouse/clickhouse-server:25.8@sha256:4d1c9bb8b6a62f47a5217931ce04f1274938fecb39d733d918de4cd38b421b25}
+    environment:
+      CLICKHOUSE_DB: blackbear
+      CLICKHOUSE_USER: blackbear
+      # Compose refuses to start until the operator provides a real value.
+      CLICKHOUSE_PASSWORD: ${BLACKBEAR_CLICKHOUSE_PASSWORD:?set BLACKBEAR_CLICKHOUSE_PASSWORD in .env or the environment}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - blackbear_clickhouse:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8123/ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+    cpus: ${BLACKBEAR_CLICKHOUSE_CPUS:-2.0}
+    mem_limit: ${BLACKBEAR_CLICKHOUSE_MEMORY:-4g}
+    pids_limit: ${BLACKBEAR_CLICKHOUSE_PIDS:-1024}
+    stop_grace_period: 60s
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  blackbear-credential-init:
+    image: debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        source_directory=/credential-source
+        destination_directory=/credential-volume
+        [ "$$(stat -c %a "$${source_directory}")" = 700 ] || { echo "credential source directory must use mode 0700" >&2; exit 1; }
+        source_count=0
+        for source_key in "$${source_directory}"/*.key; do
+          [ -f "$${source_key}" ] && [ ! -L "$${source_key}" ] || continue
+          source_count=$$((source_count + 1))
+          [ "$${source_count}" -le 4 ] || { echo "credential keyring exceeds four files" >&2; exit 1; }
+          source_mode=$$(stat -c %a "$${source_key}")
+          { [ "$${source_mode}" = 400 ] || [ "$${source_mode}" = 600 ]; } || { echo "credential source files must use mode 0400 or 0600" >&2; exit 1; }
+          key_name=$${source_key##*/}
+          key_id=$${key_name%.key}
+          echo "$${key_id}" | grep -Eq '^[A-Za-z0-9_-]{1,32}$$' || { echo "invalid credential key ID" >&2; exit 1; }
+          encoded_key=$$(tr -d '[:space:]' < "$${source_key}")
+          echo "$${encoded_key}" | grep -Eq '^[0-9A-Fa-f]{64}$$' || { echo "invalid credential key" >&2; exit 1; }
+          unset encoded_key
+          rm -f -- "$${destination_directory}/.$${key_name}.next"
+          install -o 10001 -g 10001 -m 0400 "$${source_key}" "$${destination_directory}/.$${key_name}.next"
+          mv -f "$${destination_directory}/.$${key_name}.next" "$${destination_directory}/$${key_name}"
+        done
+        [ "$${source_count}" -ge 1 ] || { echo "credential keyring is empty" >&2; exit 1; }
+        for installed_key in "$${destination_directory}"/*.key; do
+          [ -e "$${installed_key}" ] || continue
+          key_name=$${installed_key##*/}
+          [ -f "$${source_directory}/$${key_name}" ] || rm -f -- "$${installed_key}"
+        done
+        chown 10001:10001 "$${destination_directory}"
+        chmod 0700 "$${destination_directory}"
+    volumes:
+      - ${BLACKBEAR_CREDENTIAL_KEY_DIRECTORY:-./secrets/credentials}:/credential-source:ro
+      - blackbear_credentials:/credential-volume
+    restart: "no"
+    cpus: ${BLACKBEAR_INIT_CPUS:-0.25}
+    mem_limit: ${BLACKBEAR_INIT_MEMORY:-64m}
+    pids_limit: ${BLACKBEAR_INIT_PIDS:-64}
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+
+  blackbear-node:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      BLACKBEAR_CONFIG: /etc/blackbear/blackbear.toml
+      # Keep local bootstrap functional. Set to true only when a TLS reverse
+      # proxy terminates the public HTTPS connection in front of this service.
+      BLACKBEAR_SECURE_COOKIES: ${BLACKBEAR_SECURE_COOKIES:-false}
+      BLACKBEAR_TELEMETRY_USERNAME: blackbear
+      BLACKBEAR_TELEMETRY_PASSWORD: ${BLACKBEAR_CLICKHOUSE_PASSWORD:?set BLACKBEAR_CLICKHOUSE_PASSWORD in .env or the environment}
+      BLACKBEAR_CREDENTIAL_KEY_DIRECTORY: /run/secrets/blackbear-credentials
+      BLACKBEAR_CREDENTIAL_ACTIVE_KEY_ID: ${BLACKBEAR_CREDENTIAL_ACTIVE_KEY_ID:-primary}
+      BLACKBEAR_COLLECTOR_INTERVAL_SECONDS: ${BLACKBEAR_COLLECTOR_INTERVAL_SECONDS:-60}
+      SSL_CERT_FILE: ${BLACKBEAR_TLS_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}
+      # Legacy upgrade bridge only. Fresh installs enter database credentials
+      # in the console and leave every value below empty. After replacing all
+      # legacy env-backed records, remove the values from the deployment.
+      BLACKBEAR_DATABASE_PASSWORD: ${BLACKBEAR_DATABASE_PASSWORD:-}
+      BLACKBEAR_COUNT_PASSWORD: ${BLACKBEAR_COUNT_PASSWORD:-}
+      BLACKBEAR_MONITOR_PASSWORD_1: ${BLACKBEAR_MONITOR_PASSWORD_1:-}
+      BLACKBEAR_MONITOR_PASSWORD_2: ${BLACKBEAR_MONITOR_PASSWORD_2:-}
+      BLACKBEAR_MONITOR_PASSWORD_3: ${BLACKBEAR_MONITOR_PASSWORD_3:-}
+      BLACKBEAR_MONITOR_PASSWORD_4: ${BLACKBEAR_MONITOR_PASSWORD_4:-}
+      BLACKBEAR_MONITOR_PASSWORD_5: ${BLACKBEAR_MONITOR_PASSWORD_5:-}
+      BLACKBEAR_MONITOR_PASSWORD_6: ${BLACKBEAR_MONITOR_PASSWORD_6:-}
+      BLACKBEAR_MONITOR_PASSWORD_7: ${BLACKBEAR_MONITOR_PASSWORD_7:-}
+      BLACKBEAR_MONITOR_PASSWORD_8: ${BLACKBEAR_MONITOR_PASSWORD_8:-}
+      RUST_LOG: ${BLACKBEAR_RUST_LOG:-info}
+    volumes:
+      # Create this file from config/blackbear.example.toml before first start.
+      - ${BLACKBEAR_CONFIG_FILE:-./config/blackbear.toml}:/etc/blackbear/blackbear.toml:ro
+      - ${BLACKBEAR_TLS_CA_DIRECTORY:-./secrets/ca-certificates}:/etc/blackbear/ca-certificates:ro
+      - blackbear_credentials:/run/secrets/blackbear-credentials:ro
+      - blackbear_control:/var/lib/blackbear/control
+      - blackbear_outbox:/var/lib/blackbear/outbox
+      - blackbear_exports:/var/lib/blackbear/exports
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      blackbear-credential-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:3000/health/ready"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+    cpus: ${BLACKBEAR_NODE_CPUS:-2.0}
+    mem_limit: ${BLACKBEAR_NODE_MEMORY:-2g}
+    pids_limit: ${BLACKBEAR_NODE_PIDS:-512}
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    stop_grace_period: 30s
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  blackbear-web:
+    build:
+      context: .
+      dockerfile: web/apps/community-console/Dockerfile
+      args:
+        # Forks and release automation should point this at the exact
+        # corresponding source revision offered to remote users.
+        BLACKBEAR_SOURCE_URL: ${BLACKBEAR_SOURCE_URL:-https://github.com/Qwmxjk0/blackbear}
+    ports:
+      - "${BLACKBEAR_WEB_BIND_ADDRESS:-127.0.0.1}:${BLACKBEAR_WEB_PORT:-5173}:80"
+    depends_on:
+      blackbear-node:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/health/live"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+    cpus: ${BLACKBEAR_WEB_CPUS:-0.5}
+    mem_limit: ${BLACKBEAR_WEB_MEMORY:-256m}
+    pids_limit: ${BLACKBEAR_WEB_PIDS:-128}
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx:mode=1777,size=16m
+      - /var/run:mode=1777,size=16m
+      - /tmp:mode=1777,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      # Nginx starts on the privileged HTTP port, then drops to its worker user.
+      - NET_BIND_SERVICE
+      - SETUID
+      - SETGID
+      # Its startup routine assigns the temporary cache directories to workers.
+      - CHOWN
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  blackbear_credentials:
+  blackbear_control:
+  blackbear_outbox:
+  blackbear_exports:
+  blackbear_clickhouse:

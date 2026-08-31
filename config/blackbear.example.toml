@@ -1,0 +1,41 @@
+[server]
+bind_address = "0.0.0.0:3000"
+demo_mode = false
+secure_cookies = false
+
+[storage]
+control_database = "/var/lib/blackbear/control/blackbear.db"
+outbox_directory = "/var/lib/blackbear/outbox"
+export_directory = "/var/lib/blackbear/exports"
+telemetry_mode = "clickhouse"
+telemetry_url = "http://clickhouse:8123"
+telemetry_database = "blackbear"
+detail_retention_days = 14
+rollup_retention_days = 90
+# Reserved for a later rollup store; the M1 API reports rollups_active=false.
+outbox_max_bytes = 5368709120
+
+[runtime]
+# Profiles: edge (small host), standard (default), large (dedicated Node).
+# Explicit values below override the profile and must match container/Kubernetes
+# CPU and memory limits.
+resource_profile = "standard"
+collector_max_concurrent = 2
+collector_max_cpu_jobs = 2
+collector_max_observations = 5000
+collector_max_sql_bytes = 65536
+collector_max_batch_bytes = 16777216
+collector_deadline_seconds = 15
+collector_interval_seconds = 60
+# Slow or failing targets are polled less often. Three consecutive failures open
+# only that target's circuit; one half-open probe is attempted after five minutes.
+collector_slow_threshold_seconds = 12
+collector_failure_threshold = 3
+collector_circuit_open_seconds = 300
+collector_max_interval_seconds = 900
+
+# Credential keys stay outside this file in the read-only bounded keyring.
+# Database passwords entered in the console are sealed before SQLite is written.
+# Legacy env: references remain readable during migration.
+# For the production Compose topology, copy this file to config/blackbear.toml;
+# BLACKBEAR_SECURE_COOKIES is enforced by compose.yaml.
