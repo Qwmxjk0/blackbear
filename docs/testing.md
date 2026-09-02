@@ -35,7 +35,11 @@ Run this before every commit:
 It checks Rust formatting and lints, runs all non-ignored Rust tests, checks and
 builds the web console, validates shell syntax, and checks the working diff for
 whitespace errors. It also checks release version consistency, upgrade baseline
-guards, and extracted tar/ZIP and Compose parity. Docker Compose must be
+guards, extracted tar/ZIP and Compose parity, and nine browser evidence-lifecycle
+regressions against a temporary production-build preview. Install the locked web
+dependencies with `npm --prefix web ci` and Chromium with
+`(cd web && npx playwright install chromium)` first; Linux CI also uses
+`--with-deps`. Docker Compose must be
 installed, but this gate does not start Docker or connect to a database.
 
 To run a smaller feedback loop while developing:
@@ -63,10 +67,24 @@ with synthetic credentials and remove them on exit:
 ./scripts/test/mssql-version-matrix.sh
 ```
 
-The PostgreSQL matrix covers the pinned PostgreSQL 14-18 images. The SQL Server
+The PostgreSQL matrix covers the pinned PostgreSQL 14-18 images, including
+managed-session cancellation, privilege drift, and trusted, refused, mismatched,
+untrusted, and expired TLS certificate fixtures. The SQL Server
 matrix covers the pinned SQL Server 2019, 2022, and 2025 images. SQL Server uses
 `linux/amd64`; Apple Silicon hosts therefore run it through emulation and should
 expect a slower, resource-intensive test.
+On macOS the SQL Server harness also builds and runs the Rust client in the
+Linux builder image to qualify the deployed OpenSSL transport. Native macOS
+SecureTransport is a separate, unqualified boundary. An explicit
+`BLACKBEAR_TEST_RUST_IMAGE` must contain this exact checkout and dependencies.
+
+Run `python3 scripts/test/mssql-tls-fixture.py` with the release-image variables
+used by release-pack acceptance to test verified TLS through the Linux Node API.
+For each SQL Server version it checks a multi-CA file (signing root second),
+wrong hostname, unknown CA, expired CA, malformed/missing CA file, and restored
+trust. File-error rejection applies to this private-CA server; OpenSSL can still
+trust platform certificate directories. It does not test established-session
+certificate rotation or native macOS/Windows trust behavior.
 
 Run these only against the disposable containers created by the scripts. Never
 point the matrix credentials or administrative setup at a production, staging,
@@ -90,13 +108,14 @@ It does not certify live PostgreSQL or SQL Server collection by itself.
 
 ## Layer 4: full data-path acceptance
 
-The disposable SQL Server path is automated:
+Both disposable database paths are automated:
 
 ```bash
+./scripts/test/postgres-data-path.sh
 ./scripts/test/mssql-data-path.sh
 ```
 
-It verifies SQL Server Query Store → collector → durable outbox → ClickHouse →
+They verify PostgreSQL statement statistics or SQL Server Query Store → collector → durable outbox → ClickHouse →
 authenticated API → rendered Chromium UI, including ClickHouse outage and
 replay. It builds the current images and extracts the release pack, so allow
 several minutes and sufficient Docker memory. The test does not accept a target
@@ -141,6 +160,7 @@ Release operations additionally use:
 ./scripts/test/release-pack-structure.sh
 ./scripts/test/release-pack-smoke.sh
 ./scripts/test/backup-restore-smoke.sh
+bash ./scripts/test/https-service-smoke.sh
 bash ./scripts/test/upgrade-contract.sh
 ./scripts/test/postgres-version-matrix.sh
 ./scripts/test/mssql-version-matrix.sh
@@ -164,12 +184,16 @@ result size, retries, memory, CPU, storage, and test data must remain bounded.
 | --- | --- |
 | Rust format, Clippy, and non-ignored workspace tests | Yes |
 | Web typecheck and production build | Yes |
+| Browser evidence expiry, request failure/recovery, and scope changes | Yes; also release gate |
 | Upgrade baseline rejection and argument contract (no Docker) | Yes |
 | PostgreSQL and SQL Server container matrices | Release gate; manual for connector pull requests |
 | Clean local installation and stack smoke test | No; run manually for runtime changes |
 | MSSQL full data path and Chromium Query Analytics acceptance | Release/manual gate; not pull-request CI |
 | PostgreSQL full data path and Chromium Query Analytics acceptance | Release/manual gate; not pull-request CI |
 | Backup, restore failure cleanup, same-image upgrade mechanics, and stopped-upgrade recovery | Release gate |
+| Trusted HTTPS proxy, security headers, and Secure/HttpOnly login | Release gate |
+| SQL Server verified TLS through the Linux Node image | Release gate |
+| Cargo/npm dependency audits and High/Critical image scan on amd64 and arm64 | Release gate; unresolved findings block promotion |
 | Coverage threshold | Not yet enforced |
 
 Real database matrices and both full data paths remain outside pull-request CI

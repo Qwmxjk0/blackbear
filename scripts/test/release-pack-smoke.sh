@@ -59,8 +59,8 @@ after_key="$(shasum -a 256 "$extracted_pack/secrets/credentials/primary.key" | a
 
 volume_count="$(docker volume ls \
   --filter "label=com.docker.compose.project=$project_name" --quiet | wc -l | tr -d '[:space:]')"
-[[ "$volume_count" == "5" ]] || {
-  echo "Expected five isolated release-pack volumes, found $volume_count" >&2
+[[ "$volume_count" == "6" ]] || {
+  echo "Expected six isolated release-pack volumes, found $volume_count" >&2
   exit 1
 }
 

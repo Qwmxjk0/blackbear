@@ -39,13 +39,18 @@ for required_file in \
   config/blackbear.example.toml \
   scripts/ops/preflight.sh \
   scripts/ops/start.sh \
+  scripts/ops/validate-candidate.sh \
   scripts/ops/trial.sh \
+  scripts/ops/access-info.sh \
   scripts/ops/doctor.sh \
   scripts/ops/smoke-test.sh \
   scripts/ops/backup.sh \
   scripts/ops/restore.sh \
   scripts/ops/upgrade.sh \
   docs/operations.md \
+  docs/ubuntu-service.md \
+  docs/remote-access.md \
+  docs/uninstall.md \
   docs/mssql-trial.md \
   docs/testing.md \
   README.md \
@@ -97,6 +102,8 @@ def normalized(path):
         service = value["services"][service_name]
         service.pop("build", None)
         service.pop("image", None)
+    if value["services"]["blackbear-credential-init"].get("network_mode") != "none":
+        raise SystemExit("credential/config initialization must have no network")
     return value
 
 source = normalized(sys.argv[1])

@@ -4,13 +4,14 @@ set -Eeuo pipefail
 
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_dir"
+source "$repo_dir/scripts/ops/file-mode.sh"
 
 command -v docker >/dev/null || { echo "docker is required" >&2; exit 1; }
 docker compose version >/dev/null
 
 if [[ -e .env ]]; then
   [[ -f .env && ! -L .env ]] || { echo ".env must be a regular file, not a symlink." >&2; exit 1; }
-  env_mode="$(stat -f '%Lp' .env 2>/dev/null || stat -c '%a' .env)"
+  env_mode="$(blackbear_file_mode .env)"
   [[ "$env_mode" == 600 ]] || { echo ".env must use owner-only mode 0600." >&2; exit 1; }
 fi
 
@@ -19,8 +20,17 @@ if [[ -z "$config_file" && -f .env ]]; then
   config_file="$(sed -n -E 's/^[[:space:]]*BLACKBEAR_CONFIG_FILE[[:space:]]*=[[:space:]]*//p' .env | head -n 1)"
 fi
 config_file="${config_file:-./config/blackbear.toml}"
-[[ -f "$config_file" ]] || {
-  echo "Missing $config_file. Copy config/blackbear.example.toml first." >&2
+[[ -f "$config_file" && ! -L "$config_file" ]] || {
+  echo "$config_file must be a regular file, not a symlink. Copy config/blackbear.example.toml first." >&2
+  exit 1
+}
+config_mode="$(blackbear_file_mode "$config_file")"
+[[ "$config_mode" == 600 ]] || {
+  echo "$config_file must use owner-only mode 0600." >&2
+  exit 1
+}
+(( $(blackbear_file_size "$config_file") <= 1048576 )) || {
+  echo "$config_file exceeds the 1 MiB deployment limit." >&2
   exit 1
 }
 
@@ -59,12 +69,16 @@ active_credential_key_id="${active_credential_key_id:-primary}"
   echo "Missing credential keyring directory: $credential_key_directory" >&2
   exit 1
 }
-credential_key_directory_mode="$(stat -f '%Lp' "$credential_key_directory" 2>/dev/null || stat -c '%a' "$credential_key_directory")"
+credential_key_directory_mode="$(blackbear_file_mode "$credential_key_directory")"
 [[ "$credential_key_directory_mode" == "700" ]] || {
   echo "Credential keyring directory must use owner-only mode 0700." >&2
   exit 1
 }
-credential_key_entry_count="$(find "$credential_key_directory" -mindepth 1 -maxdepth 1 -print | wc -l | tr -d '[:space:]')"
+credential_key_entry_count=0
+while IFS= read -r -d '' _credential_key_entry; do
+  (( credential_key_entry_count += 1 ))
+  (( credential_key_entry_count <= 4 )) || break
+done < <(find "$credential_key_directory" -mindepth 1 -maxdepth 1 -print0)
 (( credential_key_entry_count >= 1 && credential_key_entry_count <= 4 )) || {
   echo "Credential keyring must contain between one and four key files." >&2
   exit 1
@@ -74,7 +88,11 @@ while IFS= read -r credential_key_path; do
     echo "Credential keyring may contain only regular <key-id>.key files." >&2
     exit 1
   }
-  credential_key_file_mode="$(stat -f '%Lp' "$credential_key_path" 2>/dev/null || stat -c '%a' "$credential_key_path")"
+  (( $(blackbear_file_size "$credential_key_path") <= 256 )) || {
+    echo "Credential key files may not exceed 256 bytes." >&2
+    exit 1
+  }
+  credential_key_file_mode="$(blackbear_file_mode "$credential_key_path")"
   [[ "$credential_key_file_mode" == "400" || "$credential_key_file_mode" == "600" ]] || {
     echo "Credential key files must use owner-only mode 0400 or 0600." >&2
     exit 1
@@ -141,6 +159,9 @@ case "$web_bind_address" in
     }
     ;;
 esac
+
+source "$repo_dir/scripts/ops/access-info.sh"
+blackbear_validate_public_url "$(read_setting BLACKBEAR_PUBLIC_URL)" "$secure_cookies"
 
 tls_ca_directory="$(read_setting BLACKBEAR_TLS_CA_DIRECTORY)"
 tls_ca_directory="${tls_ca_directory:-./secrets/ca-certificates}"

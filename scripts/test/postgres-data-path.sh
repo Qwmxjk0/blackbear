@@ -44,7 +44,7 @@ if [[ "${BLACKBEAR_E2E_SKIP_BROWSER_INSTALL:-false}" != true ]]; then
   (
     cd "$repository_root/web"
     npm ci
-    if [[ "$(uname -s)" == Linux ]]; then npm exec playwright install --with-deps chromium; else npm exec playwright install chromium; fi
+    if [[ "$(uname -s)" == Linux ]]; then npm exec -- playwright install --with-deps chromium; else npm exec -- playwright install chromium; fi
   ) >/dev/null
 fi
 if [[ "${BLACKBEAR_E2E_SKIP_BUILD:-false}" != true ]]; then
@@ -76,7 +76,7 @@ docker run --detach --name "$postgres_container" --network "container:$node_cont
   "$postgres_image" -c shared_preload_libraries=pg_stat_statements -c compute_query_id=on >/dev/null
 postgres_ready=false
 for _attempt in {1..90}; do
-  if docker exec "$postgres_container" pg_isready --username postgres --dbname blackbear_test >/dev/null 2>&1; then postgres_ready=true; break; fi
+  if docker logs "$postgres_container" 2>&1 | grep --fixed-strings "PostgreSQL init process complete" >/dev/null && docker exec "$postgres_container" psql --username postgres --dbname blackbear_test --no-password --command "SELECT 1" >/dev/null 2>&1; then postgres_ready=true; break; fi
   sleep 1
 done
 [[ "$postgres_ready" == true ]] || fail "PostgreSQL did not become ready"
@@ -154,7 +154,7 @@ pre_outage_data_as_of="$(jq -r '.meta.data_as_of' "$response_body")"
 
 BLACKBEAR_E2E_BASE_URL="$base_url" BLACKBEAR_E2E_ADMIN_USERNAME="$admin_username" \
 BLACKBEAR_E2E_ADMIN_PASSWORD="$admin_password" BLACKBEAR_E2E_ENGINE=postgresql \
-  npm --prefix "$repository_root/web" run test:e2e -- --project=chromium tests/postgres-query-analytics.spec.ts >/dev/null
+  npm --prefix "$repository_root/web/apps/community-console" run test:e2e -- --project=chromium tests/postgres-query-analytics.spec.ts >/dev/null
 
 compose stop clickhouse >/dev/null
 outbox_count_at_stop="$(docker exec "$node_container" /bin/sh -c 'set -- /var/lib/blackbear/outbox/*.json; if [ -e "$1" ]; then echo "$#"; else echo 0; fi')"

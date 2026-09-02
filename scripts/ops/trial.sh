@@ -7,13 +7,22 @@ umask 077
 repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repository_root"
 
+for required_tool in docker openssl curl; do
+  command -v "$required_tool" >/dev/null || {
+    echo "Missing requirement: $required_tool. See docs/ubuntu-service.md before installing." >&2
+    exit 1
+  }
+done
+docker compose version >/dev/null || {
+  echo "Docker Compose plugin is required. See docs/ubuntu-service.md." >&2
+  exit 1
+}
+
 # This directory contains public CA material, not private keys. Creating it
 # here prevents Docker from creating a root-owned bind-mount source on first use.
-mkdir -p secrets/ca-certificates
-
-command -v docker >/dev/null || { echo "docker is required" >&2; exit 1; }
-docker compose version >/dev/null
-command -v openssl >/dev/null || { echo "openssl is required" >&2; exit 1; }
+if [[ ! -e secrets/ca-certificates ]]; then
+  install -d -m 0755 secrets/ca-certificates
+fi
 
 project_name="${COMPOSE_PROJECT_NAME:-blackbear}"
 volume_exists() {
@@ -90,12 +99,11 @@ for _attempt in {1..60}; do
 done
 if [[ "$runtime_ready" != "true" ]]; then
   ./scripts/ops/doctor.sh || true
-  echo "Blackbear did not become ready within 60 seconds." >&2
+  echo "Blackbear did not pass readiness checks after 60 attempts. See the diagnosis above." >&2
   exit 1
 fi
 ./scripts/ops/doctor.sh
 
 published_endpoint="$(docker compose port blackbear-web 80 | head -n 1)"
-web_port="${published_endpoint##*:}"
-echo "Blackbear local trial is ready at http://127.0.0.1:${web_port}"
-echo "Create the first administrator, then follow docs/mssql-trial.md."
+echo "Local container health checks passed."
+./scripts/ops/access-info.sh "$published_endpoint"

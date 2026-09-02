@@ -9,13 +9,50 @@ mssql_matrix=(
 )
 
 active_container=""
+test_target_volume=""
+owned_builder=""
 cleanup() {
   if [[ -n "${active_container}" ]]; then
     docker rm --force --volumes "${active_container}" >/dev/null 2>&1 || true
     active_container=""
   fi
 }
-trap cleanup EXIT INT TERM
+cleanup_all() {
+  cleanup
+  if [[ -n "$test_target_volume" ]]; then
+    docker volume rm "$test_target_volume" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$owned_builder" ]]; then
+    docker image rm "$owned_builder" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup_all EXIT INT TERM
+
+# Qualify the deployed OpenSSL transport, not macOS SecureTransport. The native
+# macOS driver is a separate, unqualified platform boundary for SQL Server.
+if [[ "$(uname -s)" == Darwin && -z "${BLACKBEAR_TEST_RUST_IMAGE:-}" ]]; then
+  owned_builder="blackbear-mssql-test-builder:$$"
+  docker build --platform linux/amd64 --target builder --tag "$owned_builder" "$repository_root"
+  export BLACKBEAR_TEST_RUST_IMAGE="$owned_builder"
+fi
+if [[ -n "${BLACKBEAR_TEST_RUST_IMAGE:-}" ]]; then
+  test_target_volume="blackbear-mssql-test-target-$$"
+fi
+
+run_tests() {
+  if [[ -n "${BLACKBEAR_TEST_RUST_IMAGE:-}" ]]; then
+    # The optional builder image contains this exact checkout and Cargo cache.
+    # Host networking reaches only the disposable published loopback DB ports.
+    docker run --rm --network host --memory 2g --cpus 2 \
+      --volume "$test_target_volume:/src/target" \
+      --env BLACKBEAR_EXPECTED_MSSQL_MAJOR --env BLACKBEAR_MSSQL_PORT \
+      --env BLACKBEAR_MSSQL_PASSWORD --env BLACKBEAR_MSSQL_TEXT_PASSWORD \
+      --env BLACKBEAR_MSSQL_CUSTOM_PASSWORD --env BLACKBEAR_MSSQL_ADMIN_PASSWORD \
+      "$BLACKBEAR_TEST_RUST_IMAGE" cargo test --release "$@"
+  else
+    cargo test "$@"
+  fi
+}
 
 sqlcmd() {
   if docker exec "${active_container}" test -x /opt/mssql-tools18/bin/sqlcmd; then
@@ -26,6 +63,8 @@ sqlcmd() {
 }
 
 cd "${repository_root}"
+# Compilation must finish before generating time-sensitive Query Store evidence.
+run_tests --package blackbear-connector-mssql --test container_matrix --no-run
 for entry in "${mssql_matrix[@]}"; do
   major="${entry%%|*}"
   image="${entry#*|}"
@@ -81,17 +120,21 @@ for entry in "${mssql_matrix[@]}"; do
   sqlcmd -S localhost -U sa -P 'Blackbear-Test-Only!9264' -d blackbear_test -b -Q \
     "ALTER AUTHORIZATION ON TYPE::dbo.blackbear_owned_type TO blackbear_custom_owner; GRANT SELECT ON OBJECT::dbo.blackbear_custom_events(observed_at) TO blackbear_custom_owner;" >/dev/null
 
+  # Seed only after setup, then wait for this query's own normal executions to close.
+  sqlcmd -S localhost -U sa -P 'Blackbear-Test-Only!9264' -d blackbear_test -b -Q \
+    "SELECT COUNT_BIG(*) AS blackbear_marker_count FROM dbo.blackbear_marker WHERE marker_id > 0; SELECT COUNT_BIG(*) AS blackbear_marker_count FROM dbo.blackbear_marker WHERE marker_id > 0; EXEC sys.sp_query_store_flush_db;" >/dev/null
   closed="false"
   for _attempt in {1..90}; do
-    closed_count="$(sqlcmd -S localhost -U sa -P 'Blackbear-Test-Only!9264' -d blackbear_test -h -1 -W -Q "SET NOCOUNT ON; SELECT COUNT_BIG(*) FROM sys.query_store_runtime_stats AS rs INNER JOIN sys.query_store_runtime_stats_interval AS rsi ON rsi.runtime_stats_interval_id = rs.runtime_stats_interval_id WHERE rsi.end_time <= SYSUTCDATETIME();" | tr -d '\r[:space:]')"
-    if [[ "${closed_count}" =~ ^[1-9][0-9]*$ ]]; then
+    closed_count="$(sqlcmd -S localhost -U sa -P 'Blackbear-Test-Only!9264' -d blackbear_test -h -1 -W -Q "SET NOCOUNT ON; WITH recent AS (SELECT TOP (2) runtime_stats_interval_id FROM sys.query_store_runtime_stats_interval WHERE end_time <= SYSUTCDATETIME() ORDER BY end_time DESC, runtime_stats_interval_id DESC) SELECT COALESCE(MAX(marker.executions), 0) FROM (SELECT SUM(rs.count_executions) AS executions FROM sys.query_store_runtime_stats AS rs JOIN recent ON recent.runtime_stats_interval_id = rs.runtime_stats_interval_id JOIN sys.query_store_plan AS p ON p.plan_id = rs.plan_id JOIN sys.query_store_query AS q ON q.query_id = p.query_id JOIN sys.query_store_query_text AS qt ON qt.query_text_id = q.query_text_id WHERE rs.execution_type = 0 AND qt.query_sql_text LIKE N'%blackbear_marker_count%' AND qt.query_sql_text NOT LIKE N'%query_store%' GROUP BY rs.runtime_stats_interval_id, q.query_id, p.plan_id, rs.execution_type) AS marker;" | tr -d '\r[:space:]')"
+    if [[ "${closed_count}" =~ ^[0-9]+$ ]] && (( closed_count >= 2 )); then
       closed="true"
       break
     fi
     sleep 1
   done
   if [[ "${closed}" != "true" ]]; then
-    echo "Query Store did not produce a closed interval for SQL Server ${major}" >&2
+    sqlcmd -S localhost -U sa -P 'Blackbear-Test-Only!9264' -d blackbear_test -Q "SELECT q.query_id, p.plan_id, rs.runtime_stats_interval_id, rs.count_executions, rs.execution_type, rsi.start_time, rsi.end_time FROM sys.query_store_runtime_stats rs JOIN sys.query_store_runtime_stats_interval rsi ON rsi.runtime_stats_interval_id = rs.runtime_stats_interval_id JOIN sys.query_store_plan p ON p.plan_id = rs.plan_id JOIN sys.query_store_query q ON q.query_id = p.query_id JOIN sys.query_store_query_text qt ON qt.query_text_id = q.query_text_id WHERE qt.query_sql_text LIKE N'%blackbear_marker_count%' AND qt.query_sql_text NOT LIKE N'%query_store%';"
+    echo "Query Store marker did not reach two executions in the latest two closed intervals for SQL Server ${major}" >&2
     exit 1
   fi
 
@@ -104,7 +147,7 @@ for entry in "${mssql_matrix[@]}"; do
   BLACKBEAR_MSSQL_TEXT_PASSWORD='Blackbear-Text-Only!5842' \
   BLACKBEAR_MSSQL_CUSTOM_PASSWORD='Blackbear-Custom-Only!6842' \
   BLACKBEAR_MSSQL_ADMIN_PASSWORD='Blackbear-Test-Only!9264' \
-    cargo test --package blackbear-connector-mssql --test container_matrix -- --ignored --nocapture
+    run_tests --package blackbear-connector-mssql --test container_matrix -- --ignored --nocapture
 
   cancelled="false"
   for _attempt in {1..20}; do

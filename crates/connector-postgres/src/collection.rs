@@ -38,7 +38,12 @@ pub(crate) async fn collect_queries(
     let Some(statement_stats) = plan.statement_stats.clone() else {
         return Ok(empty_batch(plan, false));
     };
-    if !query_analytics_available {
+    if !query_analytics_available
+        || !plan
+            .report
+            .capability(&CapabilityId::least_privilege())
+            .is_some_and(|status| status.state == CapabilityState::Available)
+    {
         return Ok(empty_batch(plan, false));
     }
     let collect_query_text =
@@ -67,7 +72,7 @@ pub(crate) async fn collect_queries(
         .batch_execute("SET TRANSACTION READ ONLY")
         .await
         .map_err(collection_error)?;
-    let timeout_ms = request.deadline.as_millis().clamp(1, i32::MAX as u128) as i32;
+    let timeout_ms = request.deadline.as_millis().clamp(1, 1_000) as i32;
     let timeout_setting = format!("{timeout_ms}ms");
     transaction
         .query_one(

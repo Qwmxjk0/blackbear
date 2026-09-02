@@ -92,9 +92,6 @@ target_started=true
 BLACKBEAR_NODE_IMAGE="$target_node_repository" BLACKBEAR_WEB_IMAGE="$target_web_repository" \
   BLACKBEAR_VERSION="$runtime_version" ./scripts/ops/start.sh
 BLACKBEAR_NODE_IMAGE="$target_node_repository" BLACKBEAR_WEB_IMAGE="$target_web_repository" \
-  BLACKBEAR_VERSION="$runtime_version" docker compose up -d --wait --wait-timeout 180 \
-  clickhouse blackbear-node blackbear-web
-BLACKBEAR_NODE_IMAGE="$target_node_repository" BLACKBEAR_WEB_IMAGE="$target_web_repository" \
   BLACKBEAR_VERSION="$runtime_version" ./scripts/ops/smoke-test.sh
 BLACKBEAR_NODE_IMAGE="$target_node_repository" BLACKBEAR_WEB_IMAGE="$target_web_repository" \
   BLACKBEAR_VERSION="$runtime_version" ./scripts/ops/doctor.sh

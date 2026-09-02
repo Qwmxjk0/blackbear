@@ -29,8 +29,9 @@ Closure evidence:
   while a legacy layout fails startup before partition or TTL mutation. This is
   storage qualification, not a ClickHouse database-connector support claim.
 - Every qualified collection uses one read-only session per database, has a
-  one-second hard cost gate (1.67% maximum duty at the 60-second minimum
-  cadence), invalidates timed-out sessions, verifies server-side disappearance
+  one-second fixture cost gate (1.67% duty at the tested/default 60-second
+  cadence; shorter configured cadences require separate workload qualification),
+  invalidates timed-out sessions, verifies server-side disappearance
   within two seconds, and verifies fresh-connection recovery.
 - Workspace tests, formatting, warning-free Clippy, Web typecheck, and Web
   production build passed at closure; matrix containers and volumes were

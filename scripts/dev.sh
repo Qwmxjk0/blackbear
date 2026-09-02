@@ -3,10 +3,15 @@ set -eu
 
 repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 
+"$repo_dir/scripts/check-dev-requirements.sh"
+
 if [ ! -d "$repo_dir/web/node_modules" ]; then
-  echo "Web dependencies are missing. Run: npm --prefix web install" >&2
+  echo "Web dependencies are missing. Run: npm --prefix web ci" >&2
   exit 1
 fi
+
+echo "Development demo only: synthetic data, in-memory accounts."
+echo "For persistent service installation, use ./scripts/ops/trial.sh (see docs/ubuntu-service.md)."
 
 cleanup() {
   if [ -n "${api_pid:-}" ]; then

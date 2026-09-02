@@ -1,3 +1,5 @@
+mod admission;
+
 use argon2::{
     Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
     password_hash::{SaltString, rand_core::OsRng},
@@ -246,6 +248,8 @@ pub struct CreatedSession {
 pub struct AuthService {
     connection: Arc<Mutex<Connection>>,
     credential_cipher: Option<Arc<CredentialCipher>>,
+    hash_capacity: Arc<tokio::sync::Semaphore>,
+    login_limiter: Arc<Mutex<admission::LoginLimiter>>,
 }
 
 struct CredentialCipher {
@@ -261,6 +265,8 @@ struct SealedCredential {
 
 #[derive(Debug, Error)]
 pub enum AuthError {
+    #[error("authentication capacity or rate limit reached; retry later")]
+    AuthenticationBusy,
     #[error("local administrator has already been created")]
     AlreadyInitialized,
     #[error("username or password is invalid")]
@@ -633,6 +639,10 @@ impl AuthService {
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
             credential_cipher: credential_cipher.map(Arc::new),
+            hash_capacity: Arc::new(tokio::sync::Semaphore::new(2)),
+            login_limiter: Arc::new(Mutex::new(admission::LoginLimiter::new(
+                std::time::Instant::now(),
+            ))),
         })
     }
 
@@ -792,8 +802,14 @@ impl AuthService {
         username: String,
         password: String,
     ) -> Result<CreatedSession, AuthError> {
+        let username = validate_credentials(&username, &password)?;
+        self.admit_login(&username)?;
+        if !self.needs_setup().await? {
+            return Err(AuthError::AlreadyInitialized);
+        }
         let service = self.clone();
-        run_blocking(move || service.setup_admin_blocking(&username, &password)).await
+        self.run_hash_job(move || service.setup_admin_blocking(&username, &password))
+            .await
     }
 
     pub async fn login(
@@ -801,8 +817,41 @@ impl AuthService {
         username: String,
         password: String,
     ) -> Result<CreatedSession, AuthError> {
+        let username = validate_credentials(&username, &password)
+            .map_err(|_| AuthError::InvalidCredentials)?;
+        self.admit_login(&username)?;
         let service = self.clone();
-        run_blocking(move || service.login_blocking(&username, &password)).await
+        self.run_hash_job(move || service.login_blocking(&username, &password))
+            .await
+    }
+
+    async fn run_hash_job<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce() -> Result<T, AuthError> + Send + 'static,
+    ) -> Result<T, AuthError> {
+        let permit = self
+            .hash_capacity
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AuthError::AuthenticationBusy)?;
+        run_blocking(move || {
+            let _permit = permit;
+            operation()
+        })
+        .await
+    }
+
+    fn admit_login(&self, username: &str) -> Result<(), AuthError> {
+        if self
+            .login_limiter
+            .lock()
+            .map_err(|_| AuthError::LockPoisoned)?
+            .admit(username, std::time::Instant::now())
+        {
+            Ok(())
+        } else {
+            Err(AuthError::AuthenticationBusy)
+        }
     }
 
     pub async fn authenticate(
@@ -832,6 +881,14 @@ impl AuthService {
         password: &str,
     ) -> Result<CreatedSession, AuthError> {
         let username = validate_credentials(username, password)?;
+        {
+            let connection = self.lock_connection()?;
+            let initialized: bool =
+                connection.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |row| row.get(0))?;
+            if initialized {
+                return Err(AuthError::AlreadyInitialized);
+            }
+        }
         let password_hash = hash_password(password)?;
         let now = Utc::now();
         let (token, token_hash) = generate_session_token();
@@ -879,7 +936,8 @@ impl AuthService {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        let Some((user_id, password_hash, role, disabled)) = record else {
+        drop(connection);
+        let Some((user_id, password_hash, _role, disabled)) = record else {
             return Err(AuthError::InvalidCredentials);
         };
         if disabled {
@@ -891,28 +949,45 @@ impl AuthService {
             .verify_password(password.as_bytes(), &parsed_hash)
             .map_err(|_| AuthError::InvalidCredentials)?;
 
+        self.finish_login(user_id, &username, &password_hash)
+    }
+
+    fn finish_login(
+        &self,
+        user_id: i64,
+        username: &str,
+        verified_hash: &str,
+    ) -> Result<CreatedSession, AuthError> {
+        let mut connection = self.lock_connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let role: Option<String> = transaction.query_row(
+            "SELECT role FROM users WHERE id = ?1 AND username = ?2 AND password_hash = ?3 AND disabled = 0",
+            params![user_id, username, verified_hash], |row| row.get(0)
+        ).optional()?;
+        let role = role.ok_or(AuthError::InvalidCredentials)?;
+        let user = AuthenticatedUser {
+            id: user_id,
+            username: username.to_owned(),
+            role,
+            project_ids: load_project_ids(&transaction, user_id)?,
+            database_resource_ids: load_database_resource_ids(&transaction, user_id)?,
+        };
         let now = Utc::now();
         let expires_at = now + Duration::hours(SESSION_TTL_HOURS);
         let (token, token_hash) = generate_session_token();
-        connection.execute(
+        transaction.execute(
             "DELETE FROM sessions WHERE expires_at <= ?1",
             [now.timestamp()],
         )?;
-        connection.execute(
+        transaction.execute(
             "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?1, ?2, ?3, ?4)",
             params![token_hash, user_id, expires_at.timestamp(), now.timestamp()],
         )?;
-
+        transaction.commit()?;
         Ok(CreatedSession {
             token,
             expires_at,
-            user: AuthenticatedUser {
-                id: user_id,
-                username,
-                role,
-                project_ids: load_project_ids(&connection, user_id)?,
-                database_resource_ids: load_database_resource_ids(&connection, user_id)?,
-            },
+            user,
         })
     }
 
@@ -985,7 +1060,7 @@ impl AuthService {
         database_resource_ids: Vec<String>,
     ) -> Result<ManagedUser, AuthError> {
         let service = self.clone();
-        run_blocking(move || {
+        self.run_hash_job(move || {
             let username = validate_credentials(&username, &password)?;
             let role = validate_role(&role)?;
             let projects = normalize_projects(project_ids);
@@ -2932,9 +3007,18 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, AuthError> + Send + 'static,
 {
-    tokio::task::spawn_blocking(operation)
-        .await
-        .map_err(|_| AuthError::Interrupted)?
+    static CAPACITY: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    let permit = CAPACITY
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(64)))
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AuthError::AuthenticationBusy)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        operation()
+    })
+    .await
+    .map_err(|_| AuthError::Interrupted)?
 }
 
 fn validate_role(role: &str) -> Result<String, AuthError> {
@@ -3455,6 +3539,116 @@ mod tests {
             .setup_admin("second".into(), "another secure password".into())
             .await;
         assert!(matches!(result, Err(AuthError::AlreadyInitialized)));
+    }
+
+    #[tokio::test]
+    async fn hash_saturation_does_not_block_control_or_reopen_setup() {
+        let auth = AuthService::open_in_memory().unwrap();
+        let setup = auth
+            .setup_admin("admin".into(), "a secure password".into())
+            .await
+            .unwrap();
+        let _busy = auth
+            .hash_capacity
+            .clone()
+            .acquire_many_owned(2)
+            .await
+            .unwrap();
+        assert!(matches!(
+            auth.login("admin".into(), "a secure password".into()).await,
+            Err(AuthError::AuthenticationBusy)
+        ));
+        assert!(matches!(
+            auth.setup_admin("second".into(), "a secure password".into())
+                .await,
+            Err(AuthError::AlreadyInitialized)
+        ));
+        assert!(auth.authenticate(setup.token).await.unwrap().is_some());
+        assert_eq!(auth.list_users().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn canceled_hash_caller_retains_capacity_until_blocking_work_finishes() {
+        let auth = AuthService::open_in_memory().unwrap();
+        let _other_job = auth.hash_capacity.clone().acquire_owned().await.unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let service = auth.clone();
+        let caller = tokio::spawn(async move {
+            service
+                .run_hash_job(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+                .await
+        });
+        entered_rx.await.unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(matches!(
+            auth.run_hash_job(|| Ok(())).await,
+            Err(AuthError::AuthenticationBusy)
+        ));
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while auth.hash_capacity.available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        auth.run_hash_job(|| Ok(())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_issuance_rechecks_disabled_hash_and_current_access() {
+        let auth = AuthService::open_in_memory().unwrap();
+        let user = auth
+            .setup_admin("admin".into(), "a secure password".into())
+            .await
+            .unwrap()
+            .user;
+        let hash: String = auth
+            .lock_connection()
+            .unwrap()
+            .query_row(
+                "SELECT password_hash FROM users WHERE id = ?1",
+                [user.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        auth.update_user(
+            user.id,
+            "viewer".into(),
+            false,
+            vec!["restricted-project".into()],
+            vec!["one-database".into()],
+        )
+        .await
+        .unwrap();
+        let session = auth.finish_login(user.id, "admin", &hash).unwrap();
+        assert_eq!(session.user.role, "viewer");
+        assert_eq!(session.user.project_ids, ["restricted-project"]);
+        assert_eq!(session.user.database_resource_ids, ["one-database"]);
+        auth.update_user(user.id, "viewer".into(), true, vec![], vec![])
+            .await
+            .unwrap();
+        assert!(matches!(
+            auth.finish_login(user.id, "admin", &hash),
+            Err(AuthError::InvalidCredentials)
+        ));
+        auth.lock_connection()
+            .unwrap()
+            .execute(
+                "UPDATE users SET disabled = 0, password_hash = 'changed' WHERE id = ?1",
+                [user.id],
+            )
+            .unwrap();
+        assert!(matches!(
+            auth.finish_login(user.id, "admin", &hash),
+            Err(AuthError::InvalidCredentials)
+        ));
     }
 
     #[tokio::test]

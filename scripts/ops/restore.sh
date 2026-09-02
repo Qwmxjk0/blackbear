@@ -102,7 +102,8 @@ outbox_volume="$(volume_id blackbear_outbox)"
 exports_volume="$(volume_id blackbear_exports)"
 clickhouse_volume="$(volume_id blackbear_clickhouse)"
 credential_volume="$(volume_id blackbear_credentials)"
-for volume in "$control_volume" "$outbox_volume" "$exports_volume" "$clickhouse_volume" "$credential_volume"; do
+config_volume="$(volume_id blackbear_config)"
+for volume in "$control_volume" "$outbox_volume" "$exports_volume" "$clickhouse_volume" "$credential_volume" "$config_volume"; do
   [[ -n "$volume" ]] || { echo "Expected Blackbear target volume not found." >&2; exit 1; }
 done
 
@@ -137,6 +138,9 @@ if [[ -z "$credential_key_directory" && -f .env ]]; then
 fi
 credential_key_directory="${credential_key_directory:-./secrets/credentials}"
 [[ "$credential_key_directory" = /* ]] || credential_key_directory="$repository_root/$credential_key_directory"
+config_file="$(read_setting BLACKBEAR_CONFIG_FILE)"
+config_file="${config_file:-./config/blackbear.toml}"
+[[ "$config_file" = /* ]] || config_file="$repository_root/$config_file"
 IFS=',' read -r -a required_key_ids <<< "$backup_credential_key_ids"
 for key_id in "${required_key_ids[@]}"; do
   key_path="$credential_key_directory/$key_id.key"
@@ -146,11 +150,51 @@ for key_id in "${required_key_ids[@]}"; do
   }
 done
 
+# Restore compatibility must be checked against the exact configuration and
+# keyring used by the running Node. Reject drift before maintenance and before
+# creating any disposable validation copy.
+helper_image="${BLACKBEAR_BACKUP_HELPER_IMAGE:-alpine:3.21@sha256:48b0309ca019d89d40f670aa1bc06e426dc0931948452e8491e3d65087abc07d}"
+docker run --rm --network none --user 0:0 \
+  -v "$config_file:/source-config:ro" -v "$config_volume:/derived-config:ro" \
+  "$helper_image" sh -ec '
+    [ -f /source-config ] && [ ! -L /source-config ]
+    [ -f /derived-config/blackbear.toml ] && [ ! -L /derived-config/blackbear.toml ]
+    [ "$(find /derived-config -mindepth 1 -maxdepth 1 | wc -l)" -eq 1 ]
+    cmp -s /source-config /derived-config/blackbear.toml
+  ' || {
+    echo "Host configuration does not match the derived runtime configuration; run start.sh to synchronize it before restore." >&2
+    exit 1
+  }
+docker run --rm --network none --user 0:0 \
+  -v "$credential_key_directory:/source:ro" -v "$credential_volume:/derived:ro" \
+  "$helper_image" sh -ec '
+    source_count=0
+    for source_key in /source/*.key; do
+      [ -f "$source_key" ] && [ ! -L "$source_key" ] || continue
+      source_count=$((source_count + 1))
+      key_name=${source_key##*/}
+      [ -f "/derived/$key_name" ] && [ ! -L "/derived/$key_name" ] || exit 21
+      cmp -s "$source_key" "/derived/$key_name" || exit 22
+    done
+    derived_count=0
+    for derived_key in /derived/*.key; do
+      [ -f "$derived_key" ] && [ ! -L "$derived_key" ] || continue
+      derived_count=$((derived_count + 1))
+      key_name=${derived_key##*/}
+      [ -f "/source/$key_name" ] && [ ! -L "/source/$key_name" ] || exit 23
+    done
+    [ "$source_count" -eq "$derived_count" ] && [ "$source_count" -ge 1 ]
+  ' || {
+    echo "Host credential keyring does not match the derived runtime keyring; run start.sh to synchronize it before restore." >&2
+    exit 1
+  }
+
 # Validate the archived control store against the current release binary and
-# current keyring before clearing any target volume. The validator uses a
-# disposable control volume and in-memory telemetry; it cannot mutate the live
-# control store or ClickHouse.
-validation_volume="blackbear-restore-validation-$$"
+# current keyring before clearing any target volume. Every validation volume is
+# disposable and every validation container has networking disabled.
+validation_volume="blackbear-restore-validation-control-$$"
+validation_config_volume="blackbear-restore-validation-config-$$"
+validation_credential_volume="blackbear-restore-validation-credentials-$$"
 validation_container="blackbear-restore-validation-$$"
 validation_resources_created=false
 maintenance_started=false
@@ -162,6 +206,8 @@ cleanup_restore() {
   trap - EXIT
   docker rm --force "$validation_container" >/dev/null 2>&1 || true
   docker volume rm "$validation_volume" >/dev/null 2>&1 || true
+  docker volume rm "$validation_config_volume" >/dev/null 2>&1 || true
+  docker volume rm "$validation_credential_volume" >/dev/null 2>&1 || true
   if [[ "$maintenance_started" == true && "$restore_succeeded" != true ]]; then
     if ! docker compose stop blackbear-web blackbear-node clickhouse >/dev/null 2>&1; then
       echo "CRITICAL: failed to stop an incomplete restore. Run: docker compose stop blackbear-web blackbear-node clickhouse" >&2
@@ -174,20 +220,26 @@ trap cleanup_restore EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 docker volume create "$validation_volume" >/dev/null
+docker volume create "$validation_config_volume" >/dev/null
+docker volume create "$validation_credential_volume" >/dev/null
 validation_resources_created=true
-helper_image="${BLACKBEAR_BACKUP_HELPER_IMAGE:-alpine:3.21@sha256:48b0309ca019d89d40f670aa1bc06e426dc0931948452e8491e3d65087abc07d}"
-docker run --rm --user 0:0 -v "$validation_volume:/target" -v "$backup_dir:/backup:ro" "$helper_image" \
+docker run --rm --network none --user 0:0 -v "$validation_volume:/target" -v "$backup_dir:/backup:ro" "$helper_image" \
   sh -ec "tar -C /target -xzf /backup/control.tar.gz"
-docker compose run --rm --no-deps blackbear-credential-init >/dev/null
+docker compose run --rm --no-deps \
+  --volume "$validation_config_volume:/config-volume" \
+  --volume "$validation_credential_volume:/credential-volume" \
+  blackbear-credential-init >/dev/null
 active_key_id="${BLACKBEAR_CREDENTIAL_ACTIVE_KEY_ID:-}"
 if [[ -z "$active_key_id" && -f .env ]]; then
   active_key_id="$(sed -n -E 's/^[[:space:]]*BLACKBEAR_CREDENTIAL_ACTIVE_KEY_ID[[:space:]]*=[[:space:]]*//p' .env | head -n 1)"
 fi
 active_key_id="${active_key_id:-primary}"
-docker run --detach --name "$validation_container" --read-only \
+docker run --detach --name "$validation_container" --network none --read-only \
   --tmpfs /tmp:mode=1777,size=64m \
   --volume "$validation_volume:/var/lib/blackbear/control" \
-  --volume "$credential_volume:/run/secrets/blackbear-credentials:ro" \
+  --volume "$validation_config_volume:/run/blackbear-config:ro" \
+  --volume "$validation_credential_volume:/run/secrets/blackbear-credentials:ro" \
+  --env BLACKBEAR_CONFIG=/run/blackbear-config/blackbear.toml \
   --env BLACKBEAR_BIND_ADDRESS=127.0.0.1:3000 \
   --env BLACKBEAR_CONTROL_DATABASE=/var/lib/blackbear/control/blackbear.db \
   --env BLACKBEAR_OUTBOX_DIRECTORY=/tmp/outbox \
@@ -198,7 +250,7 @@ docker run --detach --name "$validation_container" --read-only \
   "$configured_node_image_id" >/dev/null
 archive_compatible=false
 for _attempt in {1..30}; do
-  if docker exec "$validation_container" curl --fail --silent http://127.0.0.1:3000/health/ready >/dev/null 2>&1; then
+  if docker exec "$validation_container" blackbear-node --healthcheck >/dev/null 2>&1; then
     archive_compatible=true
     break
   fi
@@ -211,6 +263,8 @@ done
 }
 docker rm --force "$validation_container" >/dev/null 2>&1 || true
 docker volume rm "$validation_volume" >/dev/null 2>&1 || true
+docker volume rm "$validation_config_volume" >/dev/null 2>&1 || true
+docker volume rm "$validation_credential_volume" >/dev/null 2>&1 || true
 validation_resources_created=false
 
 maintenance_started=true
@@ -232,7 +286,7 @@ destructive_started=true
 
 restore_volume() {
   local volume="$1" archive="$2"
-  docker run --rm --user 0:0 -v "$volume:/target" -v "$backup_dir:/backup:ro" "$helper_image" \
+  docker run --rm --network none --user 0:0 -v "$volume:/target" -v "$backup_dir:/backup:ro" "$helper_image" \
     sh -ec "find /target -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; tar -C /target -xzf '/backup/$archive.tar.gz'; sync"
 }
 
@@ -243,7 +297,6 @@ restore_volume "$clickhouse_volume" clickhouse
 
 target_start_attempted=true
 ./scripts/ops/start.sh
-docker compose up -d --wait --wait-timeout 180 clickhouse blackbear-node blackbear-web
 if [[ "$recovery_mode" == "--recover-stopped-upgrade" ]]; then
   echo "Recovered matching pre-upgrade images and volumes; run the matching old release smoke test before resuming upgrade work."
 else

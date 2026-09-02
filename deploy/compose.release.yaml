@@ -30,11 +30,22 @@ services:
   blackbear-credential-init:
     image: debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
     user: "0:0"
+    network_mode: none
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
         source_directory=/credential-source
         destination_directory=/credential-volume
+        config_source=/config-source/blackbear.toml
+        config_destination=/config-volume/blackbear.toml
+        [ -f "$${config_source}" ] && [ ! -L "$${config_source}" ] || { echo "config source must be a regular file" >&2; exit 1; }
+        [ "$$(stat -c %a "$${config_source}")" = 600 ] || { echo "config source must use mode 0600" >&2; exit 1; }
+        [ "$$(stat -c %s "$${config_source}")" -le 1048576 ] || { echo "config source exceeds 1 MiB" >&2; exit 1; }
+        rm -f -- /config-volume/.blackbear.toml.next
+        install -o 10001 -g 10001 -m 0400 "$${config_source}" /config-volume/.blackbear.toml.next
+        mv -f /config-volume/.blackbear.toml.next "$${config_destination}"
+        chown 10001:10001 /config-volume
+        chmod 0700 /config-volume
         [ "$$(stat -c %a "$${source_directory}")" = 700 ] || { echo "credential source directory must use mode 0700" >&2; exit 1; }
         source_count=0
         for source_key in "$${source_directory}"/*.key; do
@@ -43,6 +54,7 @@ services:
           [ "$${source_count}" -le 4 ] || { echo "credential keyring exceeds four files" >&2; exit 1; }
           source_mode=$$(stat -c %a "$${source_key}")
           { [ "$${source_mode}" = 400 ] || [ "$${source_mode}" = 600 ]; } || { echo "credential source files must use mode 0400 or 0600" >&2; exit 1; }
+          [ "$$(stat -c %s "$${source_key}")" -le 256 ] || { echo "credential source file exceeds 256 bytes" >&2; exit 1; }
           key_name=$${source_key##*/}
           key_id=$${key_name%.key}
           echo "$${key_id}" | grep -Eq '^[A-Za-z0-9_-]{1,32}$$' || { echo "invalid credential key ID" >&2; exit 1; }
@@ -62,6 +74,8 @@ services:
         chown 10001:10001 "$${destination_directory}"
         chmod 0700 "$${destination_directory}"
     volumes:
+      - ${BLACKBEAR_CONFIG_FILE:-./config/blackbear.toml}:/config-source/blackbear.toml:ro
+      - blackbear_config:/config-volume
       - ${BLACKBEAR_CREDENTIAL_KEY_DIRECTORY:-./secrets/credentials}:/credential-source:ro
       - blackbear_credentials:/credential-volume
     restart: "no"
@@ -81,7 +95,7 @@ services:
   blackbear-node:
     image: ${BLACKBEAR_NODE_IMAGE:-ghcr.io/qwmxjk0/blackbear-node}:${BLACKBEAR_VERSION:?set BLACKBEAR_VERSION in .env}
     environment:
-      BLACKBEAR_CONFIG: /etc/blackbear/blackbear.toml
+      BLACKBEAR_CONFIG: /run/blackbear-config/blackbear.toml
       BLACKBEAR_SECURE_COOKIES: ${BLACKBEAR_SECURE_COOKIES:-false}
       BLACKBEAR_TELEMETRY_USERNAME: blackbear
       BLACKBEAR_TELEMETRY_PASSWORD: ${BLACKBEAR_CLICKHOUSE_PASSWORD:?set BLACKBEAR_CLICKHOUSE_PASSWORD in .env or the environment}
@@ -103,7 +117,7 @@ services:
       BLACKBEAR_MONITOR_PASSWORD_8: ${BLACKBEAR_MONITOR_PASSWORD_8:-}
       RUST_LOG: ${BLACKBEAR_RUST_LOG:-info}
     volumes:
-      - ${BLACKBEAR_CONFIG_FILE:-./config/blackbear.toml}:/etc/blackbear/blackbear.toml:ro
+      - blackbear_config:/run/blackbear-config:ro
       - ${BLACKBEAR_TLS_CA_DIRECTORY:-./secrets/ca-certificates}:/etc/blackbear/ca-certificates:ro
       - blackbear_credentials:/run/secrets/blackbear-credentials:ro
       - blackbear_control:/var/lib/blackbear/control
@@ -115,7 +129,7 @@ services:
       blackbear-credential-init:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:3000/health/ready"]
+      test: ["CMD", "blackbear-node", "--healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 5
@@ -177,6 +191,7 @@ services:
         max-file: "3"
 
 volumes:
+  blackbear_config:
   blackbear_credentials:
   blackbear_control:
   blackbear_outbox:

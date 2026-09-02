@@ -87,7 +87,8 @@ for entry in "${postgres_matrix[@]}"; do
   BLACKBEAR_POSTGRES_RESTRICTED_URL="postgresql://blackbear_restricted:blackbear-restricted-test@127.0.0.1:${postgres_port}/blackbear_test" \
   BLACKBEAR_POSTGRES_COUNT_URL="postgresql://blackbear_count:blackbear-count-test@127.0.0.1:${postgres_port}/blackbear_test" \
   BLACKBEAR_POSTGRES_ADMIN_URL="postgresql://postgres:blackbear-admin-test@127.0.0.1:${postgres_port}/blackbear_test" \
-    cargo test --package blackbear-connector-postgres --test container_matrix -- --ignored --nocapture
+    cargo test --package blackbear-connector-postgres --test container_matrix -- --ignored --nocapture --test-threads=1
 
+  bash scripts/test/postgres-tls-fixture.sh "$active_container" "$postgres_port"
   cleanup
 done

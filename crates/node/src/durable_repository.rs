@@ -27,6 +27,10 @@ pub struct DurableTelemetryRepository {
     primary: Arc<dyn TelemetryRepository>,
     outbox: Arc<DurableOutbox>,
     prepared: AtomicBool,
+    integrity_blocked: AtomicBool,
+    replay_gate: tokio::sync::Mutex<()>,
+    readiness_probe: tokio::sync::Mutex<()>,
+    readiness_cache: std::sync::Mutex<Option<(std::time::Instant, bool)>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,12 +51,25 @@ impl DurableTelemetryRepository {
             primary,
             outbox,
             prepared: AtomicBool::new(false),
+            integrity_blocked: AtomicBool::new(false),
+            replay_gate: tokio::sync::Mutex::new(()),
+            readiness_probe: tokio::sync::Mutex::new(()),
+            readiness_cache: std::sync::Mutex::new(None),
         }
     }
 
     /// Retries pending batches in creation order. Failed deliveries stay durable with bounded
     /// exponential backoff; callers can run this at startup and before collection cycles.
     pub async fn replay_ready(&self) -> Result<usize, StoreError> {
+        // A lease cannot be stolen while its writer is still active, even if the sink is slow.
+        let Ok(_replay_guard) = self.replay_gate.try_lock() else {
+            return Ok(0);
+        };
+        // Local verification must still run when the sink cannot prepare, and must be
+        // able to restore expired/unknown state without putting filesystem work on HTTP.
+        let outbox = Arc::clone(&self.outbox);
+        blocking(move || outbox.stats()).await?;
+        self.ensure_integrity().await?;
         if !self.prepared.load(Ordering::Acquire) {
             self.primary.prepare().await?;
             self.prepared.store(true, Ordering::Release);
@@ -67,6 +84,9 @@ impl DurableTelemetryRepository {
                 Ok(()) => replayed += 1,
                 Err(error) => {
                     self.prepared.store(false, Ordering::Release);
+                    if self.integrity_blocked.load(Ordering::Acquire) {
+                        return Err(error);
+                    }
                     self.defer(&batch, &error).await?;
                     break;
                 }
@@ -126,9 +146,29 @@ impl DurableTelemetryRepository {
     }
 
     async fn deliver_leased(&self, batch: &OutboxBatch) -> Result<(), StoreError> {
-        let payload: TelemetryBatch = serde_json::from_slice(&batch.payload).map_err(|error| {
-            StoreError::Unavailable(format!("cannot decode telemetry outbox batch: {error}"))
-        })?;
+        let decoded = serde_json::from_slice::<TelemetryBatch>(&batch.payload);
+        let version_supported = matches!(
+            batch.content_type.as_str(),
+            "application/vnd.blackbear.telemetry+json;v=1"
+                | "application/vnd.blackbear.telemetry+json;v=2"
+                | "application/vnd.blackbear.telemetry+json;v=3"
+        );
+        let valid = version_supported
+            && decoded.as_ref().is_ok_and(|payload| match payload {
+                TelemetryBatch::CustomMonitorRun(run) => run.validate().is_ok(),
+                _ => true,
+            });
+        if !valid {
+            self.integrity_blocked.store(true, Ordering::Release);
+            let outbox = Arc::clone(&self.outbox);
+            let id = batch.id.clone();
+            blocking(move || outbox.quarantine_batch(&id)).await?;
+            return Err(StoreError::Unavailable(
+                "telemetry integrity failure; retained batch requires operator recovery".into(),
+            ));
+        }
+        let payload =
+            decoded.map_err(|_| StoreError::Unavailable("invalid telemetry payload".into()))?;
         match payload {
             TelemetryBatch::Queries(rows) => self.primary.insert_queries(rows).await?,
             TelemetryBatch::QueryCollection {
@@ -150,11 +190,21 @@ impl DurableTelemetryRepository {
         blocking(move || outbox.ack(&id)).await
     }
 
+    async fn ensure_integrity(&self) -> Result<(), StoreError> {
+        if self.integrity_blocked.load(Ordering::Acquire) || !self.outbox.integrity_is_healthy() {
+            return Err(StoreError::Unavailable(
+                "telemetry integrity is unverified or blocked; inspect outbox health".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn defer(&self, batch: &OutboxBatch, error: &StoreError) -> Result<(), StoreError> {
         let retry_at = now_ms().saturating_add(retry_delay_ms(batch.attempts));
         let outbox = Arc::clone(&self.outbox);
         let id = batch.id.clone();
-        let message = error.to_string();
+        let _ = error;
+        let message = "telemetry destination unavailable; retry deferred";
         blocking(move || outbox.record_failure(&id, retry_at, message))
             .await
             .map(|_| ())
@@ -170,6 +220,7 @@ impl TelemetryRepository for DurableTelemetryRepository {
         if let Err(error) = self.replay_ready().await {
             tracing::warn!(%error, "could not replay pending telemetry before reserving collection capacity");
         }
+        self.ensure_integrity().await?;
         let outbox = Arc::clone(&self.outbox);
         let reservation = blocking(move || outbox.reserve_payload(max_encoded_bytes)).await?;
         Ok(Box::new(reservation))
@@ -229,6 +280,7 @@ impl TelemetryRepository for DurableTelemetryRepository {
         filter: &QueryFilter,
         limit: usize,
     ) -> Result<Vec<QueryCollectionEvidence>, StoreError> {
+        self.ensure_integrity().await?;
         self.primary.query_collection_evidence(filter, limit).await
     }
 
@@ -270,6 +322,7 @@ impl TelemetryRepository for DurableTelemetryRepository {
         before: Option<chrono::DateTime<chrono::Utc>>,
         limit: usize,
     ) -> Result<Vec<CustomMonitorRun>, StoreError> {
+        self.ensure_integrity().await?;
         self.primary
             .custom_monitor_runs(filter, monitor_id, before, limit)
             .await
@@ -280,6 +333,7 @@ impl TelemetryRepository for DurableTelemetryRepository {
         filter: &QueryFilter,
         limit: usize,
     ) -> Result<Vec<QueryObservation>, StoreError> {
+        self.ensure_integrity().await?;
         self.primary.top_queries(filter, limit).await
     }
 
@@ -288,6 +342,7 @@ impl TelemetryRepository for DurableTelemetryRepository {
         filter: &QueryFilter,
         limit: usize,
     ) -> Result<TopQueryProjection, StoreError> {
+        self.ensure_integrity().await?;
         self.primary.top_query_projection(filter, limit).await
     }
 
@@ -295,6 +350,7 @@ impl TelemetryRepository for DurableTelemetryRepository {
         &self,
         filter: &QueryFilter,
     ) -> Result<Vec<blackbear_core_domain::DatabaseScope>, StoreError> {
+        self.ensure_integrity().await?;
         self.primary.database_scopes(filter).await
     }
 
@@ -304,6 +360,7 @@ impl TelemetryRepository for DurableTelemetryRepository {
         since: chrono::DateTime<chrono::Utc>,
         limit: usize,
     ) -> Result<Vec<MonitoringSample>, StoreError> {
+        self.ensure_integrity().await?;
         self.primary.monitoring_samples(filter, since, limit).await
     }
 
@@ -312,11 +369,35 @@ impl TelemetryRepository for DurableTelemetryRepository {
         filter: &QueryFilter,
         limit: usize,
     ) -> Result<Vec<DatabaseSession>, StoreError> {
+        self.ensure_integrity().await?;
         self.primary.active_sessions(filter, limit).await
     }
 
     async fn is_ready(&self) -> bool {
-        self.primary.is_ready().await
+        if self.ensure_integrity().await.is_err() {
+            return false;
+        }
+        if let Some((checked, ready)) = *self
+            .readiness_cache
+            .lock()
+            .expect("readiness cache poisoned")
+        {
+            if checked.elapsed() < std::time::Duration::from_secs(1) {
+                return ready;
+            }
+        }
+        let Ok(_probe) = self.readiness_probe.try_lock() else {
+            return false;
+        };
+        let ready =
+            tokio::time::timeout(std::time::Duration::from_secs(2), self.primary.is_ready())
+                .await
+                .unwrap_or(false);
+        *self
+            .readiness_cache
+            .lock()
+            .expect("readiness cache poisoned") = Some((std::time::Instant::now(), ready));
+        ready && self.ensure_integrity().await.is_ok()
     }
 }
 
@@ -366,6 +447,9 @@ mod tests {
 
     struct ControlledRepository {
         online: AtomicBool,
+        readiness_calls: AtomicU64,
+        readiness_hold: AtomicBool,
+        readiness_release: tokio::sync::Notify,
         received: Mutex<Vec<QueryObservation>>,
         received_evidence: Mutex<Vec<QueryCollectionEvidence>>,
         received_custom_monitor_runs: Mutex<Vec<CustomMonitorRun>>,
@@ -373,6 +457,14 @@ mod tests {
 
     #[async_trait]
     impl TelemetryRepository for ControlledRepository {
+        async fn prepare(&self) -> Result<(), StoreError> {
+            if self.online.load(Ordering::Relaxed) {
+                Ok(())
+            } else {
+                Err(StoreError::Unavailable("offline".into()))
+            }
+        }
+
         async fn insert_queries(&self, rows: Vec<QueryObservation>) -> Result<(), StoreError> {
             if !self.online.load(Ordering::Relaxed) {
                 return Err(StoreError::Unavailable("offline".into()));
@@ -455,6 +547,10 @@ mod tests {
             Ok(Vec::new())
         }
         async fn is_ready(&self) -> bool {
+            self.readiness_calls.fetch_add(1, Ordering::Relaxed);
+            if self.readiness_hold.load(Ordering::Relaxed) {
+                self.readiness_release.notified().await;
+            }
             self.online.load(Ordering::Relaxed)
         }
     }
@@ -565,7 +661,178 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_delivery_is_durable_and_a_ready_batch_replays() {
+    async fn poison_blocks_all_scopes_and_admission_across_restart_without_losing_bytes() {
+        let mut invalid_run = custom_monitor_run();
+        invalid_run.schema_version = 255;
+        for (payload, content_type) in [
+            (
+                b"invalid typed data".to_vec(),
+                "application/vnd.blackbear.telemetry+json;v=3",
+            ),
+            (
+                serde_json::to_vec(&TelemetryBatch::Queries(vec![])).unwrap(),
+                "application/vnd.blackbear.telemetry+json;v=999",
+            ),
+            (
+                serde_json::to_vec(&TelemetryBatch::CustomMonitorRun(Box::new(invalid_run)))
+                    .unwrap(),
+                "application/vnd.blackbear.telemetry+json;v=3",
+            ),
+        ] {
+            let directory = test_directory();
+            let outbox =
+                Arc::new(DurableOutbox::open(OutboxConfig::new(&directory, 1_000_000)).unwrap());
+            let primary =
+                Arc::new(blackbear_telemetry_store::InMemoryTelemetryRepository::default());
+            outbox
+                .enqueue(NewOutboxBatch {
+                    source: OUTBOX_SOURCE.into(),
+                    content_type: content_type.into(),
+                    payload,
+                    available_at_unix_ms: 0,
+                })
+                .unwrap();
+            let repository = DurableTelemetryRepository::new(primary.clone(), outbox.clone());
+            assert!(repository.replay_ready().await.is_err());
+            assert!(!repository.is_ready().await);
+            assert!(repository.reserve_collection(100).await.is_err());
+            let retained = outbox.stats().unwrap();
+            assert_eq!(retained.quarantined_batches, 1);
+            assert!(retained.quarantined_bytes > 0);
+            drop(repository);
+            drop(outbox);
+            let reopened =
+                Arc::new(DurableOutbox::open(OutboxConfig::new(&directory, 1_000_000)).unwrap());
+            let restarted = DurableTelemetryRepository::new(primary, reopened);
+            assert!(!restarted.is_ready().await);
+            assert!(
+                restarted
+                    .top_queries(&QueryFilter::default(), 10)
+                    .await
+                    .is_err()
+            );
+            assert!(restarted.reserve_collection(100).await.is_err());
+            assert!(restarted.replay_ready().await.is_err());
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_readiness_is_bounded_and_quarantine_overrides_cached_success() {
+        let directory = test_directory();
+        let outbox =
+            Arc::new(DurableOutbox::open(OutboxConfig::new(&directory, 1_000_000)).unwrap());
+        let primary = Arc::new(ControlledRepository {
+            online: AtomicBool::new(true),
+            readiness_calls: AtomicU64::new(0),
+            readiness_hold: AtomicBool::new(true),
+            readiness_release: tokio::sync::Notify::new(),
+            received: Mutex::new(Vec::new()),
+            received_evidence: Mutex::new(Vec::new()),
+            received_custom_monitor_runs: Mutex::new(Vec::new()),
+        });
+        let repository = Arc::new(DurableTelemetryRepository::new(
+            primary.clone(),
+            outbox.clone(),
+        ));
+        let first = repository.clone();
+        let probe = tokio::spawn(async move { first.is_ready().await });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while primary.readiness_calls.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut callers = tokio::task::JoinSet::new();
+        for _ in 0..256 {
+            let repository = repository.clone();
+            callers.spawn(async move { repository.is_ready().await });
+        }
+        while let Some(result) = callers.join_next().await {
+            assert!(!result.unwrap());
+        }
+        assert_eq!(primary.readiness_calls.load(Ordering::Relaxed), 1);
+        primary.readiness_hold.store(false, Ordering::Relaxed);
+        primary.readiness_release.notify_one();
+        assert!(probe.await.unwrap());
+        assert!(repository.is_ready().await);
+        assert_eq!(primary.readiness_calls.load(Ordering::Relaxed), 1);
+        *repository.readiness_cache.lock().unwrap() = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(2),
+            true,
+        ));
+        primary.online.store(false, Ordering::Relaxed);
+        assert!(
+            !repository.is_ready().await,
+            "expired success cannot hide a failed probe"
+        );
+        *repository.readiness_cache.lock().unwrap() = Some((std::time::Instant::now(), true));
+        let batch = outbox
+            .enqueue(NewOutboxBatch {
+                source: "fixture".into(),
+                content_type: "test".into(),
+                payload: vec![],
+                available_at_unix_ms: 0,
+            })
+            .unwrap();
+        outbox.quarantine_batch(&batch.id).unwrap();
+        assert!(
+            !repository.is_ready().await,
+            "integrity failure overrides cached success immediately"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn corruption_found_during_reservation_cannot_admit_collection() {
+        let directory = test_directory();
+        let outbox =
+            Arc::new(DurableOutbox::open(OutboxConfig::new(&directory, 1_000_000)).unwrap());
+        let primary = Arc::new(blackbear_telemetry_store::InMemoryTelemetryRepository::default());
+        let repository = DurableTelemetryRepository::new(primary, outbox.clone());
+        let _replay_busy = repository.replay_gate.lock().await;
+        std::fs::write(directory.join("broken.json"), b"broken").unwrap();
+        assert!(repository.reserve_collection(100).await.is_err());
+        assert_eq!(outbox.stats().unwrap().quarantined_batches, 1);
+        assert!(!repository.is_ready().await);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_local_reconciliation_overrides_cached_readiness_and_can_recover() {
+        let directory = test_directory();
+        let outbox =
+            Arc::new(DurableOutbox::open(OutboxConfig::new(&directory, 1_000_000)).unwrap());
+        let primary = Arc::new(blackbear_telemetry_store::InMemoryTelemetryRepository::default());
+        let repository = DurableTelemetryRepository::new(primary, outbox.clone());
+        assert!(repository.is_ready().await);
+        let moved = directory.with_extension("offline");
+        std::fs::rename(&directory, &moved).unwrap();
+        assert!(repository.replay_ready().await.is_err());
+        for _ in 0..256 {
+            assert!(!repository.is_ready().await);
+            assert!(
+                repository
+                    .top_queries(&QueryFilter::default(), 10)
+                    .await
+                    .is_err()
+            );
+        }
+        std::fs::rename(&moved, &directory).unwrap();
+        repository.replay_ready().await.unwrap();
+        assert!(repository.is_ready().await);
+        assert!(
+            repository
+                .top_queries(&QueryFilter::default(), 10)
+                .await
+                .is_ok()
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_reconciliation_precedes_failed_sink_preparation() {
         let directory = test_directory();
         let outbox = Arc::new(
             DurableOutbox::open(OutboxConfig::new(&directory, 1_000_000)).expect("outbox opens"),
@@ -575,6 +842,9 @@ mod tests {
             received: Mutex::new(Vec::new()),
             received_evidence: Mutex::new(Vec::new()),
             received_custom_monitor_runs: Mutex::new(Vec::new()),
+            readiness_calls: AtomicU64::new(0),
+            readiness_hold: AtomicBool::new(false),
+            readiness_release: tokio::sync::Notify::new(),
         });
         let repository = DurableTelemetryRepository::new(primary.clone(), outbox.clone());
 
@@ -583,6 +853,34 @@ mod tests {
             .await
             .expect("an unavailable remote should be queued");
         assert_eq!(outbox.stats().expect("stats").pending_batches, 1);
+
+        // Local corruption must be reconciled even if remote preparation fails.
+        std::fs::write(directory.join("broken.json"), b"broken").unwrap();
+        assert!(repository.replay_ready().await.is_err());
+        assert!(!outbox.integrity_is_healthy());
+        assert_eq!(outbox.stats().unwrap().quarantined_batches, 1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_delivery_replays_in_order_after_sink_recovery() {
+        let directory = test_directory();
+        let outbox =
+            Arc::new(DurableOutbox::open(OutboxConfig::new(&directory, 1_000_000)).unwrap());
+        let primary = Arc::new(ControlledRepository {
+            online: AtomicBool::new(false),
+            received: Mutex::new(Vec::new()),
+            received_evidence: Mutex::new(Vec::new()),
+            received_custom_monitor_runs: Mutex::new(Vec::new()),
+            readiness_calls: AtomicU64::new(0),
+            readiness_hold: AtomicBool::new(false),
+            readiness_release: tokio::sync::Notify::new(),
+        });
+        let repository = DurableTelemetryRepository::new(primary.clone(), outbox.clone());
+        repository
+            .insert_queries(vec![observation()])
+            .await
+            .unwrap();
 
         primary.online.store(true, Ordering::Relaxed);
         let payload = serde_json::to_vec(&TelemetryBatch::Queries(vec![observation()]))
@@ -612,6 +910,9 @@ mod tests {
             received: Mutex::new(Vec::new()),
             received_evidence: Mutex::new(Vec::new()),
             received_custom_monitor_runs: Mutex::new(Vec::new()),
+            readiness_calls: AtomicU64::new(0),
+            readiness_hold: AtomicBool::new(false),
+            readiness_release: tokio::sync::Notify::new(),
         });
         let repository = DurableTelemetryRepository::new(primary.clone(), outbox.clone());
 
@@ -649,6 +950,9 @@ mod tests {
             received: Mutex::new(Vec::new()),
             received_evidence: Mutex::new(Vec::new()),
             received_custom_monitor_runs: Mutex::new(Vec::new()),
+            readiness_calls: AtomicU64::new(0),
+            readiness_hold: AtomicBool::new(false),
+            readiness_release: tokio::sync::Notify::new(),
         });
         let repository = DurableTelemetryRepository::new(primary.clone(), outbox.clone());
 

@@ -1,3 +1,4 @@
+import { useEvidencePoll } from "./evidence-poll";
 import { CSSProperties, FormEvent, ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 
 type AuthMode = "loading" | "setup" | "login" | "authenticated";
@@ -60,6 +61,7 @@ type DatabaseSession = {
 };
 type MonitoringOverview = {
   captured_at: string;
+  fresh_until?: string | null;
   status: "healthy" | "warning" | "critical" | "stale" | "unknown";
   evidence: {
     schema_version: number;
@@ -138,6 +140,7 @@ type TopQueriesResponse = {
   data: QueryObservation[];
   meta: {
     generated_at: string;
+    fresh_until?: string | null;
     data_origin: "synthetic_demo" | "database_connector";
     as_of: string | null;
     collection_as_of: string | null;
@@ -157,6 +160,7 @@ type TopQueriesResponse = {
       collection_as_of: string | null;
       data_as_of: string | null;
       suppressed_delta_count: number;
+      suppression_reasons?: string[];
       window_start: string | null;
       window_end: string | null;
     }>;
@@ -329,9 +333,6 @@ function ConsoleShell({ user, onSignedOut }: { user: User; onSignedOut: () => vo
   const [view, setView] = useState<ViewName>(() => viewFromPath());
   const [filters, setFilters] = useState<Filters>(() => filtersFromUrl());
   const [scopes, setScopes] = useState<DatabaseScope[]>([]);
-  const [monitoring, setMonitoring] = useState<MonitoringOverview | null>(null);
-  const [queries, setQueries] = useState<TopQueriesResponse | null>(null);
-  const [collectorHealth, setCollectorHealth] = useState<CollectorTargetHealth[]>([]);
   const [connections, setConnections] = useState<ConnectionConfig[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -353,31 +354,30 @@ function ConsoleShell({ user, onSignedOut }: { user: User; onSignedOut: () => vo
     }
   }, [onSignedOut, user.role]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    const parameters = scopeParameters(filters);
-    setError(null);
-    void requestJson<MonitoringOverview>(`/api/v1/monitoring/overview?${parameters}`, { signal: controller.signal })
-      .then(setMonitoring)
-      .catch((reason) => {
-        if (reason instanceof DOMException && reason.name === "AbortError") return;
-        handleRequestError(reason, setError, onSignedOut);
-      });
-    void requestJson<TopQueriesResponse>(`/api/v1/queries/top?limit=20&${parameters}`, { signal: controller.signal })
-      .then(setQueries)
-      .catch((reason) => {
-        if (reason instanceof DOMException && reason.name === "AbortError") return;
-        setQueries(null);
-        handleRequestError(reason, setError, onSignedOut);
-      });
-    void requestJson<{ data: CollectorTargetHealth[] }>(`/api/v1/collector/health?${parameters}`, { signal: controller.signal })
-      .then((result) => setCollectorHealth(result.data))
-      .catch((reason) => {
-        if (reason instanceof DOMException && reason.name === "AbortError") return;
-        setCollectorHealth([]);
-      });
-    return () => controller.abort();
-  }, [filters, onSignedOut]);
+  const parameters = scopeParameters(filters).toString();
+  const monitoringPoll = useEvidencePoll(`monitoring:${parameters}`, async (signal) => {
+    const data = await requestJson<MonitoringOverview>(`/api/v1/monitoring/overview?${parameters}`, { signal });
+    return { data, generatedAt: data.captured_at, freshUntil: data.fresh_until };
+  });
+  const queryPoll = useEvidencePoll(`queries:${parameters}`, async (signal) => {
+    const data = await requestJson<TopQueriesResponse>(`/api/v1/queries/top?limit=20&${parameters}`, { signal });
+    return { data, generatedAt: data.meta.generated_at, freshUntil: data.meta.fresh_until };
+  });
+  const healthPoll = useEvidencePoll(`health:${parameters}`, async (signal) => {
+    const reply = await requestJson<{ generated_at: string; fresh_until?: string | null; data: CollectorTargetHealth[] }>(`/api/v1/collector/health?${parameters}`, { signal });
+    return { data: reply.data, generatedAt: reply.generated_at, freshUntil: reply.fresh_until };
+  });
+  const telemetryError = queryPoll.error ?? monitoringPoll.error;
+  useEffect(() => { if (telemetryError) handleRequestError(telemetryError, setError, onSignedOut); else setError(null); }, [telemetryError, onSignedOut]);
+  const monitoring = monitoringPoll.data && (monitoringPoll.current || !hasMonitoringEvidence(monitoringPoll.data) ? monitoringPoll.data : {
+    ...monitoringPoll.data, status: "unknown" as const, summary: null, series: [], databases: [], sessions: [], waits: [],
+    evidence: { ...monitoringPoll.data.evidence, availability: "unknown" as const, coverage: "partial" as const, results_may_be_stale: true, reason_code: "revalidation_required" },
+  });
+  const queries = queryPoll.data && (queryPoll.current || !["available", "partial_available", "no_interval_activity"].includes(queryPoll.data.meta.result_state) ? queryPoll.data : {
+    ...queryPoll.data, data: [], meta: { ...queryPoll.data.meta, count: 0, result_state: "evidence_unavailable" as const, overall_availability: "unknown" as const, overall_coverage: "partial" as const, reason_code: "revalidation_required",
+      scope_states: queryPoll.data.meta.scope_states.map((scope) => ({ ...scope, result_state: "evidence_unavailable", availability: "unknown" as const, coverage: "partial" as const, reason_code: "revalidation_required" })) },
+  });
+  const collectorHealth = healthPoll.current ? healthPoll.data ?? [] : [];
 
   const options = useMemo(() => scopeOptions(scopes, connections, filters), [scopes, connections, filters]);
   const blocked = monitoring?.sessions.filter((session) => session.state === "blocked").length ?? 0;
@@ -450,14 +450,21 @@ function ConsoleShell({ user, onSignedOut }: { user: User; onSignedOut: () => vo
           <HierarchyBar filters={filters} />
           {queries?.meta.data_origin === "synthetic_demo" || monitoring?.evidence.evidence_source === "synthetic_demo" ? <div className="notice" role="status"><strong>Scripted demo scenario</strong><span>All metrics, queries, sessions, trends, and interpretations on this page are synthetic examples—not evidence from a connected database.</span></div> : null}
           {error ? <div className="notice" role="alert"><strong>Evidence unavailable</strong><span>{error}</span></div> : null}
-          {!monitoring || !queries ? <DashboardSkeleton /> : renderView(view, monitoring, queries, collectorHealth, connections, user, (connection) => setConnections((current) => [...current, connection]), (connection) => setConnections((current) => current.map((item) => item.id === connection.id ? connection : item)), navigate)}
+          {renderView(view, monitoring, queries, collectorHealth, connections, user, (connection) => setConnections((current) => [...current, connection]), (connection) => setConnections((current) => current.map((item) => item.id === connection.id ? connection : item)), navigate)}
         </main>
       </section>
     </div>
   );
 }
 
-function renderView(view: ViewName, monitoring: MonitoringOverview, queries: TopQueriesResponse, collectorHealth: CollectorTargetHealth[], connections: ConnectionConfig[], user: User, onConnectionCreated: (connection: ConnectionConfig) => void, onConnectionUpdated: (connection: ConnectionConfig) => void, onNavigate: (view: ViewName) => void) {
+function renderView(view: ViewName, monitoring: MonitoringOverview | null, queries: TopQueriesResponse | null, collectorHealth: CollectorTargetHealth[], connections: ConnectionConfig[], user: User, onConnectionCreated: (connection: ConnectionConfig) => void, onConnectionUpdated: (connection: ConnectionConfig) => void, onNavigate: (view: ViewName) => void) {
+  if (view === "connections") return <ConnectionsView connections={connections} onCreated={onConnectionCreated} onUpdated={onConnectionUpdated} />;
+  if (view === "monitors") return <CustomMonitorsView user={user} />;
+  if (view === "users") return <UsersView currentUser={user} />;
+  if (view === "storage") return <StorageView />;
+  if (view === "system") return <SystemHealthView collectorHealth={collectorHealth} />;
+  if (view === "queries" && queries) return <QueryAnalyticsView connections={connections} onNavigate={onNavigate} queries={queries} />;
+  if (!monitoring || !queries) return <DashboardSkeleton />;
   if (view === "overview" && user.role === "admin" && connections.length === 0) return <GettingStartedView onNavigate={onNavigate} />;
   const needsMonitoringEvidence = ["overview", "instances", "activity", "waits", "blocking", "resources", "network"].includes(view);
   if (needsMonitoringEvidence && !hasMonitoringEvidence(monitoring)) {
@@ -467,16 +474,11 @@ function renderView(view: ViewName, monitoring: MonitoringOverview, queries: Top
   switch (view) {
     case "instances": return <InstancesView monitoring={availableMonitoring} />;
     case "queries": return <QueryAnalyticsView connections={connections} onNavigate={onNavigate} queries={queries} />;
-    case "monitors": return <CustomMonitorsView user={user} />;
     case "activity": return <ActivityView monitoring={availableMonitoring} />;
     case "waits": return <WaitsView monitoring={availableMonitoring} />;
     case "blocking": return <BlockingView monitoring={availableMonitoring} />;
     case "resources": return <ResourcesView monitoring={availableMonitoring} />;
     case "network": return <NetworkTransferView monitoring={availableMonitoring} />;
-    case "connections": return <ConnectionsView connections={connections} onCreated={onConnectionCreated} onUpdated={onConnectionUpdated} />;
-    case "users": return <UsersView currentUser={user} />;
-    case "storage": return <StorageView />;
-    case "system": return <SystemHealthView collectorHealth={collectorHealth} />;
     default: return <OverviewView monitoring={availableMonitoring} queries={queries} />;
   }
 }
@@ -616,9 +618,11 @@ function QueryAnalyticsView({ queries, connections, onNavigate }: { queries: Top
     return <div className="dashboard-stack"><Panel title={selectionRequired ? "Select one database scope" : "Top queries are not ready yet"} subtitle="No workload number is shown until Blackbear can prove one comparable source interval."><div className="empty-state guided"><strong>{queryEmptyStateTitle(queries.meta.result_state)}</strong><span>{queryEmptyStateDetail(queries.meta.result_state)}</span><small>Evidence state: {humanize(queries.meta.result_state)} · {humanize(queries.meta.overall_availability)} / {humanize(queries.meta.overall_coverage)}</small>{selectionRequired ? <span>Use the Instance and Database filters above. Blackbear does not combine interval totals from different database scopes.</span> : <button className="primary-button compact" onClick={() => onNavigate("connections")} type="button">{connections.length ? "Review collection setup" : "Add a database connection"}</button>}</div><QueryScopeEvidence states={queries.meta.scope_states} /></Panel></div>;
   }
   const rowLimited = queries.meta.scope_states.some((scope) => scope.reason_code === "query_store_row_or_batch_limit");
+  const recentWindow = queries.meta.scope_states.some((scope) => scope.reason_code === "query_store_recent_window_bounded");
+  const suppressions = [...new Set(queries.meta.scope_states.flatMap((scope) => scope.suppression_reasons ?? []))];
   return (
     <div className="dashboard-stack">
-      {queries.meta.result_state === "partial_available" ? <div className="notice evidence-notice" role="status"><strong>Partial query evidence</strong><span>This single-scope ranking covers only the exact source interval Blackbear could verify. It may not include earlier workload; {queries.meta.scope_states.reduce((sum, scope) => sum + scope.suppressed_delta_count, 0)} additional series were excluded because their changes could not be proven.</span><small>{rowLimited ? "Coverage detail: source rows or collection batches reached a configured bound; displayed values are subtotals only." : "Coverage detail: bounded recent interval without a catch-up watermark."}</small></div> : null}
+      {queries.meta.result_state === "partial_available" ? <div className="notice evidence-notice" role="status"><strong>Partial query evidence</strong><span>This single-scope ranking covers only the exact source interval Blackbear could verify. {queries.meta.scope_states.reduce((sum, scope) => sum + scope.suppressed_delta_count, 0)} additional series were excluded because their changes could not be proven.</span><small>{rowLimited ? "Coverage detail: source rows or collection batches reached a configured bound; displayed values are subtotals only." : recentWindow ? "Coverage detail: bounded recent interval without a catch-up watermark." : `Coverage detail: ${suppressions.length ? suppressions.map(humanize).join(", ") : "some series could not be verified"}; displayed values are subtotals only.`}</small></div> : null}
       <section className="metric-grid three">
         <MetricCard label="Returned fingerprints" value={number.format(queries.meta.count)} detail="In the displayed ranking" tone="neutral" />
         <MetricCard label="Calls in displayed queries" value={number.format(queries.data.reduce((sum, query) => sum + query.calls, 0))} detail="Not a whole-scope total" tone="neutral" />
@@ -887,10 +891,14 @@ function AddCustomMonitorDialog({ targets, onClose, onCreated }: { targets: Cust
 }
 
 function CustomMonitorDialog({ monitor, canManage, onClose, onUpdated }: { monitor: CustomMonitor; canManage: boolean; onClose: () => void; onUpdated: (monitor: CustomMonitor) => void }) {
-  const [current, setCurrent] = useState(monitor); const [runs, setRuns] = useState<CustomMonitorRun[]>([]); const [working, setWorking] = useState(false); const [error, setError] = useState<string | null>(null);
+  const [current, setCurrent] = useState(monitor); const [working, setWorking] = useState(false); const [error, setError] = useState<string | null>(null);
   const [credentialUsername, setCredentialUsername] = useState(""); const [credentialPassword, setCredentialPassword] = useState("");
-  const loadRuns = () => requestJson<{ captured_at: string; data: CustomMonitorRun[] }>(`/api/v1/custom-monitors/${current.id}/runs?limit=20`).then((result) => setRuns(result.data)).catch((reason) => setError(reason instanceof Error ? reason.message : "Unable to load history"));
-  useEffect(() => { void loadRuns(); const refresh = window.setInterval(() => void loadRuns(), 15_000); return () => window.clearInterval(refresh); }, [current.id]);
+  const history = useEvidencePoll(`runs:${current.id}`, async (signal) => {
+    const result = await requestJson<{ captured_at: string; data: CustomMonitorRun[] }>(`/api/v1/custom-monitors/${current.id}/runs?limit=20`, { signal });
+    return { data: result.data, generatedAt: result.captured_at, freshUntil: new Date(Date.parse(result.captured_at) + 30_000).toISOString() };
+  });
+  const runs = history.data ?? [];
+  const loadRuns = () => history.refresh();
   async function testMonitor() {
     setWorking(true); setError(null);
     try { const result = await requestJson<{ monitor: CustomMonitor; run: CustomMonitorRun; eligible_for_enable: boolean }>(`/api/v1/custom-monitors/${current.id}/test`, { method: "POST" }); setCurrent(result.monitor); onUpdated(result.monitor); await loadRuns(); }
@@ -921,7 +929,8 @@ function CustomMonitorDialog({ monitor, canManage, onClose, onUpdated }: { monit
     <div className="monitor-summary"><div><span>Configuration state</span><StatusBadge status={monitorStatusTone(current.status)} label={current.status} /></div><div><span>{monitorTemplateLabel(current)}</span><strong>{formatDuration(current.interval_seconds * 1000)}</strong></div><div><span>Threshold</span><strong>{monitorThresholdLabel(current)}</strong></div></div>
     {canManage ? <div className="credential-manager"><strong>Replace stored database credential</strong><span>Rotation stops this monitor and requires a fresh Test and Enable. Blackbear never changes the database login or grants.</span><div className="form-grid"><label>Dedicated database username<input autoComplete="username" maxLength={63} value={credentialUsername} onChange={(event) => setCredentialUsername(event.target.value)} /></label><label>New database password<input autoComplete="new-password" maxLength={16384} type="password" value={credentialPassword} onChange={(event) => setCredentialPassword(event.target.value)} /></label></div><div className="modal-actions"><button disabled={working} onClick={() => void deleteCredential()} type="button">Remove stored credential</button><button disabled={working || !credentialUsername || !credentialPassword} onClick={() => void rotateCredential()} type="button">Replace credential</button></div></div> : null}
     {error ? <p className="form-error" role="alert">{error}</p> : null}
-    <div className="table-scroll monitor-history"><table><thead><tr><th>Completed</th><th>Result</th><th>Threshold</th><th>Evidence scope</th><th>Evidence</th></tr></thead><tbody>{runs.map((run, index) => <tr key={run.run_id}><td title={run.completed_at}>{relativeTime(run.completed_at)}<small>{humanize(run.run_kind)} · {new Date(run.completed_at).toLocaleString(undefined, { timeZoneName: "short" })}</small>{run.missed_intervals > 0 ? <small>{number.format(run.missed_intervals)} scheduled windows missed before this run</small> : null}</td><td><strong>{monitorRunValue(run)}</strong><small>{run.database_operation_duration_ms === null ? "No database duration" : `${run.database_operation_duration_ms} ms`}</small></td><td>{thresholdStateLabel(run.threshold_state_at_collection, run, false)}<small>At collection{index === 0 ? ` · Current: ${thresholdStateLabel(run.current_threshold_state, run, true)}` : ""}</small></td><td>{monitorRunScope(run)}</td><td><StatusBadge status={evidenceTone(run.availability, run.coverage)} label={run.availability === "available" && run.coverage === "complete" ? "Available at collection" : run.availability} />{run.reason_code ? <small>{humanize(run.reason_code)}</small> : null}</td></tr>)}</tbody></table>{runs.length === 0 ? <div className="empty-state"><strong>No evidence yet</strong><span>Run a test before enabling scheduled collection.</span></div> : null}</div>
+    {history.error ? <p className="form-error" role="alert">History refresh failed; current evidence is unknown.</p> : null}
+    <div className="table-scroll monitor-history"><table><thead><tr><th>Completed</th><th>Result</th><th>Threshold</th><th>Evidence scope</th><th>Evidence</th></tr></thead><tbody>{runs.map((run, index) => <tr key={run.run_id}><td title={run.completed_at}>{relativeTime(run.completed_at)}<small>{humanize(run.run_kind)} · {new Date(run.completed_at).toLocaleString(undefined, { timeZoneName: "short" })}</small>{run.missed_intervals > 0 ? <small>{number.format(run.missed_intervals)} scheduled windows missed before this run</small> : null}</td><td><strong>{monitorRunValue(run)}</strong><small>{run.database_operation_duration_ms === null ? "No database duration" : `${run.database_operation_duration_ms} ms`}</small></td><td>{thresholdStateLabel(run.threshold_state_at_collection, run, false)}<small>At collection{index === 0 ? ` · Current: ${thresholdStateLabel(run.current_threshold_state, run, true, history.serverNow, history.current, current.threshold)}` : ""}</small></td><td>{monitorRunScope(run)}</td><td><StatusBadge status={evidenceTone(run.availability, run.coverage)} label={run.availability === "available" && run.coverage === "complete" ? "Available at collection" : run.availability} />{run.reason_code ? <small>{humanize(run.reason_code)}</small> : null}</td></tr>)}</tbody></table>{runs.length === 0 && !history.error ? <div className="empty-state"><strong>No evidence yet</strong><span>Run a test before enabling scheduled collection.</span></div> : null}</div>
     {canManage ? <div className="modal-actions"><button onClick={onClose} type="button">Done</button>{enabled ? <button disabled={working} onClick={() => void setEnabled(false)} type="button">Disable monitor</button> : <><button disabled={working} onClick={() => void testMonitor()} type="button">{working ? "Testing…" : "Test monitor"}</button><button className="primary-button" disabled={working || current.status !== "tested"} onClick={() => void setEnabled(true)} type="button">Enable monitor</button></>}</div> : null}
   </Modal>;
 }
@@ -964,7 +973,26 @@ function monitorRunScope(run: CustomMonitorRun) {
 }
 function monitorStatusTone(status: string): "healthy" | "warning" | "critical" | "unknown" { return status === "pending" ? "warning" : status === "enabled" || status === "tested" || status === "disabled" ? "unknown" : "critical"; }
 function evidenceTone(availability: string, coverage: string): "healthy" | "warning" | "critical" | "unknown" { return availability === "available" && coverage === "complete" ? "unknown" : availability === "restricted" ? "warning" : "critical"; }
-function thresholdStateLabel(state: CustomMonitorRun["current_threshold_state"], run: CustomMonitorRun, current: boolean) { if (state === "within_configured_threshold") return "Within configured threshold"; if (state === "breached") return "Breached"; if (state === "not_configured") return "Not configured"; if (current && run.fresh_until && Date.now() >= new Date(run.fresh_until).getTime()) return "Unknown · stale"; if ((run.measurement?.type === "windowed_sum" && run.measurement.sum === null) || (run.measurement?.type === "latest_record_age" && run.measurement.latest_record_at === null)) return "Unknown · empty population"; return "Unknown · unavailable"; }
+function thresholdStateLabel(state: CustomMonitorRun["current_threshold_state"], run: CustomMonitorRun, current: boolean, now = Date.now(), revalidated = true, threshold?: CustomMonitorThreshold | null) {
+  if (current) {
+    if (!revalidated) return "Unknown · revalidation required";
+    const expiry = Date.parse(run.fresh_until ?? "");
+    if (!Number.isFinite(expiry) || now >= expiry) return "Unknown · stale";
+    if (run.availability !== "available" || run.coverage !== "complete") return "Unknown · unavailable";
+  }
+  if (current && (state === "within_configured_threshold" || state === "breached") && run.measurement?.type === "latest_record_age" && run.measurement.latest_record_at && threshold && "target" in threshold && threshold.target === "age_seconds") {
+    const age = Math.floor((now - Date.parse(run.measurement.latest_record_at)) / 1_000);
+    if (!Number.isFinite(age) || age < 0) return "Unknown · unavailable";
+    const value = threshold.value_seconds;
+    const breached = { less_than: age < value, less_than_or_equal: age <= value, greater_than: age > value, greater_than_or_equal: age >= value, equal: age === value, not_equal: age !== value }[threshold.comparison];
+    return breached ? "Breached" : "Within configured threshold";
+  }
+  if (state === "within_configured_threshold") return "Within configured threshold";
+  if (state === "breached") return "Breached";
+  if (state === "not_configured") return "Not configured";
+  if ((run.measurement?.type === "windowed_sum" && run.measurement.sum === null) || (run.measurement?.type === "latest_record_age" && run.measurement.latest_record_at === null)) return "Unknown · empty population";
+  return "Unknown · unavailable";
+}
 
 function AddConnectionDialog({ onClose, onCreated }: { onClose: () => void; onCreated: (connection: ConnectionConfig) => void }) {
   const [form, setForm] = useState<ConnectionInput>({
@@ -1383,7 +1411,7 @@ function handleRequestError(reason: unknown, setError: (value: string) => void, 
 
 class ApiError extends Error { constructor(public status: number, message: string) { super(message); } }
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, init);
+  const response = await fetch(url, { cache: "no-store", ...init });
   if (!response.ok) {
     const body = await response.json().catch(() => null) as { error?: { message?: string } } | null;
     throw new ApiError(response.status, body?.error?.message ?? `API returned ${response.status}`);

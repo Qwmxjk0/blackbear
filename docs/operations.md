@@ -8,6 +8,11 @@ failure testing for the intended workload before production use.
 
 ## Install and preflight
 
+For Ubuntu host requirements and the distinction from the development demo,
+start with [install as a service](ubuntu-service.md). Configure direct user
+access with [remote access and HTTPS](remote-access.md). For removal, see
+[uninstall and cleanup](uninstall.md); ordinary removal retains persistent data.
+
 ```bash
 ./scripts/ops/trial.sh
 ```
@@ -17,6 +22,18 @@ ClickHouse password, and an owner-only credential key. It is safe to rerun and
 refuses to invent replacement secrets for existing data volumes. It finishes
 with the same read-only diagnosis available independently as
 `./scripts/ops/doctor.sh` or `./scripts/ops/doctor.sh --json`.
+The host configuration remains mode 0600. A bounded root initialization helper
+copies it and the keyring into separate derived volumes owned by Node UID 10001;
+Node mounts both volumes read-only. This avoids making sensitive configuration
+world-readable merely to cross the host/container UID boundary.
+`start.sh` first snapshots the owner-managed configuration and keyring into a
+private temporary directory. Candidate checks and the final volume refresh use
+that same checksummed snapshot. It also renders the resolved Compose environment
+once and pins Node and Web to the exact local image IDs before validation. The
+final start disables builds and waits for health using those frozen inputs. If
+an operator or automation changes host files, `.env`, Compose sources, or image
+tags while a start is in progress, those later changes are deferred until the
+next `start.sh`; backup rejects host/runtime config or key drift in the meantime.
 
 The Compose file is production-oriented: it requires a password, does not bind
 the node API directly to the host, binds Web to localhost by default, uses
@@ -34,11 +51,18 @@ BLACKBEAR_TLS_CA_DIRECTORY=./secrets/ca-certificates
 BLACKBEAR_TLS_CA_BUNDLE=/etc/blackbear/ca-certificates/company-bundle.pem
 ```
 
-The directory is mounted read-only and the bundle becomes the Rust TLS root
-source for PostgreSQL and SQL Server `verify-full`. Include every public and
-private root the Node needs; changing this global bundle affects all database
-connections. Preflight validates the file as PEM and rejects symlinks and
-paths outside the mount. This is server-authenticated TLS, not mutual TLS.
+The directory is mounted read-only. PostgreSQL (Rustls) uses this bundle as its
+configured root source; include the public and private roots it needs. SQL Server
+in Linux containers uses OpenSSL/native TLS: the file supplements platform
+certificate directories, so it is not an exclusive trust store. OpenSSL may
+continue using those directories if the file later becomes missing or malformed;
+chain and hostname verification remain enabled. The negative SQL Server fixture
+tests prove rejection of its private-CA server, not rejection of every server
+after bundle loss. Changing the bundle affects new database connections globally.
+Native macOS/Windows SQL Server builds use their platform trust stores and are
+not qualified here; do not assume Linux `SSL_CERT_FILE` behavior there.
+Preflight validates the file as PEM and rejects symlinks and paths outside the
+mount. This is server-authenticated TLS, not mutual TLS.
 
 Compose applies explicit CPU, memory, and PID ceilings to every service. The
 default standard profile is 2 CPU/4 GiB for ClickHouse, 2 CPU/2 GiB for Node,
@@ -64,6 +88,45 @@ telemetry repository, which is ClickHouse in the production config. The Compose
 health dependency also checks ClickHouse independently. A failed insert is held
 in the durable outbox; inspect its backlog before declaring telemetry current.
 
+Readiness uses a one-second cached result and at most one two-second ClickHouse
+probe at a time. Outbox integrity is reconciled at open and during replay; HTTP
+requests read bounded in-memory verification state instead of scanning the queue.
+Verification expires after 120 seconds without a successful local reconciliation;
+scan errors make it unknown immediately. Reconciliation runs before sink preparation
+and can recover unknown state after storage returns. Retained corruption remains
+blocked. Either unknown or blocked integrity overrides cached readiness immediately.
+This remains separate from the
+freshness and coverage of each database's evidence.
+
+Malformed, unsupported-version, or invalid custom-monitor outbox payloads are
+retained in `corrupt/`. Any quarantine stops ordered delivery, new collection
+admission, and telemetry reads for the whole Node. It survives restart; unrelated
+scopes are also unavailable. This conservative behavior prevents subsequent
+samples from silently bridging a lost collection. It does not provide per-scope
+poison isolation. Never delete quarantined files merely to make readiness green.
+Stop collection, preserve the control database, outbox, and credential keyring,
+and restore a verified consistent backup or repair the retained batch with an
+explicit evidence-gap reconciliation before restarting. Removing the damaged
+batch without recovering its evidence is not a supported repair.
+
+The outbox accepts at most 64 MiB of payload per batch; the encoded file limit is
+256 MiB plus 4 KiB. Backlog scans cache bounded metadata, not queued payloads.
+Capacity includes quarantined and crash-temporary files. Keep one Node process
+per outbox directory; out-of-band edits while Node runs are unsupported.
+
+Local authentication permits two password-hashing jobs without a waiting queue.
+Setup/login use a global burst of 20 attempts refilling at two per second, and
+an account burst of five refilling at one per 12 seconds. At most 1,024 account
+buckets are retained, with five-minute idle expiry. Public authentication bodies
+are limited to 4 KiB. HTTP 429 includes `Retry-After: 12`; it does not permanently
+lock an account. Forwarded client-IP headers are not trusted for these limits.
+
+The console polls current evidence with bounded requests and expires it locally
+when its server deadline or revalidation lease is reached. Failed refreshes do
+not preserve current healthy/complete status; monitor history remains labeled
+as evidence at collection time.
+
+
 ## Incident response
 
 | Symptom | Immediate check | Recovery |
@@ -75,8 +138,8 @@ in the durable outbox; inspect its backlog before declaring telemetry current.
 | Disk pressure | `docker system df -v` and host filesystem check | Stop writes/collecting, expand storage, then recover services |
 
 Never run `docker compose down -v` on a deployment with data to retain: it
-deletes the control, outbox, export, ClickHouse, and derived credential-copy
-volumes. It does not delete the separately stored host keyring.
+deletes the control, outbox, export, ClickHouse, and derived config/credential
+volumes. It does not delete the separately stored host configuration or keyring.
 
 ## Backup
 
@@ -88,9 +151,9 @@ Run a backup during a planned maintenance window:
 
 The script first requires healthy, running ClickHouse and Node containers whose
 image IDs match the images currently configured by Compose. It also verifies
-that the owner-managed host keyring is byte-for-byte synchronized with the
-derived runtime key volume. If any of those checks fail, no service is stopped
-and no `COMPLETE` backup is emitted. A qualified backup cannot begin during a
+that the owner-managed host configuration and keyring are byte-for-byte
+synchronized with their derived runtime volumes. If any check fails, no service
+is stopped and no `COMPLETE` backup is emitted. A qualified backup cannot begin during a
 ClickHouse incident; treat incident-time copies as unqualified manual salvage.
 
 The script stops the three services, archives the control, outbox, export, and
@@ -108,10 +171,13 @@ conservative inventory of key IDs present at backup time. It contains no
 passwords or key bytes. Restore requires those exact locally available images
 and the required host-key inventory before maintenance begins.
 
-The archive intentionally excludes the derived `blackbear_credentials` volume.
-Back up the owner-only host keyring separately and protect it as strongly as the
-control-store archive. A restore is usable only when the SQLite control store
-and every key it still references are restored together. Losing a referenced
+The archive intentionally excludes the derived `blackbear_credentials` and
+`blackbear_config` volumes. Both are rebuilt from the owner-only host files
+before Node starts.
+Back up the owner-only `config/blackbear.toml` and host keyring separately and
+protect them as strongly as the control-store archive. A restore is usable only
+when configuration, the SQLite control store, and every key it still references
+are restored together. Losing a referenced
 key cannot be repaired through the console because Node fails closed when one
 or more credential envelopes cannot be authenticated and decrypted. The SQLite
 control store itself is not encrypted and must still be protected as sensitive
@@ -142,10 +208,10 @@ smoke, and doctor. No service is restarted between the safety snapshot and
 replacement. A failure after maintenance begins leaves the deployment stopped for
 operator recovery; it never silently declares a partial restore healthy.
 
-Restore the matching host keyring before running `start.sh`. The script always
-refreshes the UID-10001 Docker-managed key copy and recreates Node, so key
-additions and retirements take effect. Plain `docker compose restart` does not
-refresh that derived key volume.
+Restore the matching host configuration and keyring before running `start.sh`.
+The script refreshes both UID-10001 Docker-managed copies and recreates Node, so
+approved changes take effect. Plain `docker compose restart` refreshes neither
+derived volume.
 
 The extracted-release acceptance test exercises backup, mutation, restore, and
 retained login/control state:

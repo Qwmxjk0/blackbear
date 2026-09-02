@@ -21,6 +21,7 @@ npm --prefix web run typecheck
 
 echo "[6/9] Building the web console"
 npm --prefix web run build
+bash ./scripts/test/web-evidence.sh
 
 echo "[7/9] Checking shell-script syntax"
 while IFS= read -r -d '' script; do
@@ -28,6 +29,8 @@ while IFS= read -r -d '' script; do
 done < <(find scripts -type f -name '*.sh' -print0)
 bash ./scripts/test/upgrade-contract.sh
 bash ./scripts/test/promotion-contract.sh
+bash ./scripts/test/access-info.sh
+bash ./scripts/test/file-mode.sh
 
 echo "[8/9] Checking extracted release-pack parity"
 ./scripts/test/release-pack-structure.sh

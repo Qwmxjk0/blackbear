@@ -30,16 +30,18 @@ chacha20poly1305 = "0.10.1"
 hex = "0.4.3"
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.40.2", features = ["backup", "bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11.0"
 thiserror = "2.0.20"
-tokio = { version = "1.53.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.53.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-postgres = { version = "0.7.15", features = ["with-chrono-0_4"] }
 tokio-postgres-rustls = "0.13.0"
 tokio-util = { version = "0.7.16", features = ["compat"] }
-tiberius = { version = "0.12.3", default-features = false, features = ["rustls", "tds73", "chrono"] }
+# Tiberius's rustls feature still pins an obsolete webpki branch. Its maintained
+# native TLS backend verifies hostnames and uses the platform trust store.
+tiberius = { version = "0.12.3", default-features = false, features = ["native-tls", "tds73", "chrono"] }
 rustls = "0.23.35"
 rustls-native-certs = "0.8.2"
 tower = { version = "0.5.3", features = ["util"] }

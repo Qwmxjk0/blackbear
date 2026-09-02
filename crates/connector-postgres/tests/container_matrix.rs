@@ -13,7 +13,180 @@ use blackbear_core_domain::{
 use blackbear_processor::process_query;
 use blackbear_telemetry_store::{InMemoryTelemetryRepository, QueryFilter, TelemetryRepository};
 use std::{env, time::Duration};
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::NoTls;
+
+async fn managed_fixture(username: &str, password: &str, instance: &str) -> PostgresConnector {
+    let mut scope = matrix_scope("blackbear_test");
+    scope.instance_id = instance.into();
+    PostgresConnector::connect(
+        scope,
+        PostgresConnectionConfig {
+            host: "127.0.0.1".into(),
+            port: required_env("BLACKBEAR_POSTGRES_PORT").parse().unwrap(),
+            database: "blackbear_test".into(),
+            username: username.into(),
+            password: password.into(),
+            tls_mode: PostgresTlsMode::Disable,
+            connect_timeout: Duration::from_secs(3),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires the PostgreSQL container matrix harness"]
+async fn caller_cancellation_closes_blocked_session_while_connector_survives() {
+    let (mut admin, connection) =
+        tokio_postgres::connect(&required_env("BLACKBEAR_POSTGRES_ADMIN_URL"), NoTls)
+            .await
+            .unwrap();
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let connector = std::sync::Arc::new(
+        managed_fixture("blackbear_count", "blackbear-count-test", "caller-cancel").await,
+    );
+    let backend_pid: i32 = admin
+        .query_one(
+            "SELECT pid FROM pg_catalog.pg_stat_activity WHERE application_name='blackbear-node/caller-cancel'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let blocker = admin.transaction().await.unwrap();
+    blocker
+        .batch_execute("LOCK TABLE count_monitor.events IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let pending = connector.clone();
+    let operation = tokio::spawn(async move {
+        pending
+            .execute_windowed_count(
+                &WindowedCountDefinition {
+                    monitor_id: "cancel-fixture".into(),
+                    schema_name: "count_monitor".into(),
+                    table_name: "events".into(),
+                    time_column: "occurred_at".into(),
+                    interval_seconds: 300,
+                },
+                None,
+            )
+            .await
+    });
+    let entered_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        blocker
+            .batch_execute("SELECT pg_catalog.pg_stat_clear_snapshot()")
+            .await
+            .unwrap();
+        let blocked: bool = blocker.query_one("SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_stat_activity WHERE pid=$1 AND wait_event_type='Lock')", &[&backend_pid]).await.unwrap().get(0);
+        if blocked {
+            break;
+        }
+        assert!(
+            !operation.is_finished(),
+            "operation must be observed blocked before cancellation"
+        );
+        assert!(tokio::time::Instant::now() < entered_deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    operation.abort();
+    assert!(operation.await.unwrap_err().is_cancelled());
+    assert!(
+        connector.discover().await.is_err(),
+        "canceled session must not be reused"
+    );
+    let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        blocker
+            .batch_execute("SELECT pg_catalog.pg_stat_clear_snapshot()")
+            .await
+            .unwrap();
+        let remaining: i64 = blocker
+            .query_one(
+                "SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE pid=$1",
+                &[&backend_pid],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if remaining == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < cleanup_deadline,
+            "canceled backend remained active while fixture lock was held"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    blocker.rollback().await.unwrap();
+    driver.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires the PostgreSQL container matrix harness"]
+async fn runtime_privilege_drift_suppresses_collection_until_restored() {
+    let (admin, connection) =
+        tokio_postgres::connect(&required_env("BLACKBEAR_POSTGRES_ADMIN_URL"), NoTls)
+            .await
+            .unwrap();
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    admin.batch_execute("CREATE ROLE blackbear_drift LOGIN PASSWORD 'blackbear-drift-test' CONNECTION LIMIT 1; GRANT pg_read_all_stats TO blackbear_drift").await.unwrap();
+    let connector = managed_fixture("blackbear_drift", "blackbear-drift-test", "role-drift").await;
+    assert_state(
+        &connector.discover().await.unwrap(),
+        CapabilityId::query_analytics(),
+        CapabilityState::Available,
+    );
+    for (change, restore) in [
+        (
+            "ALTER ROLE blackbear_drift SUPERUSER",
+            "ALTER ROLE blackbear_drift NOSUPERUSER",
+        ),
+        (
+            "ALTER ROLE blackbear_drift CONNECTION LIMIT 10",
+            "ALTER ROLE blackbear_drift CONNECTION LIMIT 1",
+        ),
+        (
+            "GRANT pg_read_server_files TO blackbear_drift",
+            "REVOKE pg_read_server_files FROM blackbear_drift",
+        ),
+        (
+            "REVOKE pg_read_all_stats FROM blackbear_drift",
+            "GRANT pg_read_all_stats TO blackbear_drift",
+        ),
+    ] {
+        admin.batch_execute(change).await.unwrap();
+        let batch = connector
+            .collect_queries(CollectionRequest {
+                max_observations: 100,
+                max_query_bytes: 1024,
+                max_batch_bytes: 128 * 1024,
+                deadline: Duration::from_secs(1),
+                query_text_policy: blackbear_connector_sdk::QueryTextPolicy::Omit,
+            })
+            .await
+            .unwrap();
+        assert!(batch.observations.is_empty());
+        assert!(!batch.complete);
+        assert_state(
+            &batch.discovery,
+            CapabilityId::query_analytics(),
+            CapabilityState::Restricted,
+        );
+        admin.batch_execute(restore).await.unwrap();
+        assert_state(
+            &connector.discover().await.unwrap(),
+            CapabilityId::query_analytics(),
+            CapabilityState::Available,
+        );
+    }
+    driver.abort();
+}
 
 #[tokio::test]
 #[ignore = "requires the PostgreSQL container matrix harness"]
@@ -768,14 +941,10 @@ async fn connect_connector(database: &str, url: &str) -> PostgresConnector {
     let (client, connection) = tokio_postgres::connect(url, NoTls)
         .await
         .expect("test database connection should succeed");
-    tokio::spawn(async move {
+    let driver = tokio::spawn(async move {
         let _result = connection.await;
     });
-    postgres_connector(database, client)
-}
-
-fn postgres_connector(database: &str, client: Client) -> PostgresConnector {
-    PostgresConnector::new(matrix_scope(database), client)
+    PostgresConnector::new(matrix_scope(database), client, driver)
         .expect("PostgreSQL scope should be accepted")
 }
 

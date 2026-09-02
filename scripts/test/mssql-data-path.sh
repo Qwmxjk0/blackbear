@@ -60,9 +60,9 @@ if [[ "${BLACKBEAR_E2E_SKIP_BROWSER_INSTALL:-false}" != true ]]; then
     cd "$repository_root/web"
     npm ci
     if [[ "$(uname -s)" == Linux ]]; then
-      npm exec playwright install --with-deps chromium
+      npm exec -- playwright install --with-deps chromium
     else
-      npm exec playwright install chromium
+      npm exec -- playwright install chromium
     fi
   ) >/dev/null
 fi

@@ -31,7 +31,7 @@ else
 fi
 
 if [[ "$overall_status" != "failed" ]] && ./scripts/ops/preflight.sh >/dev/null 2>&1; then
-  record_check "deployment.preflight" "ok" "Configuration and keyring preflight passed"
+  record_check "deployment.preflight" "ok" "Configuration size/mode and keyring preflight passed"
 else
   record_check "deployment.preflight" "failed" "Run scripts/ops/preflight.sh for the specific failure"
 fi
@@ -54,7 +54,7 @@ for service_name in clickhouse blackbear-node blackbear-web; do
 done
 
 if [[ "$services_ready" == "true" ]] && ./scripts/ops/smoke-test.sh >/dev/null 2>&1; then
-  record_check "deployment.smoke" "ok" "Proxy, API, keyring, ClickHouse auth, and schema passed"
+  record_check "deployment.smoke" "ok" "Proxy, API, config/keyring, ClickHouse auth, and schema passed"
 else
   record_check "deployment.smoke" "failed" "Required runtime smoke checks did not pass"
 fi

@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use axum::{
     Json, Router,
-    extract::{Extension, Path, Query, Request, State},
+    extract::{DefaultBodyLimit, Extension, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -244,7 +244,7 @@ impl ApiState {
 
     #[must_use]
     pub fn with_freshness_max_age(mut self, seconds: u64) -> Self {
-        self.freshness_max_age_seconds = seconds.clamp(1, i64::MAX as u64) as i64;
+        self.freshness_max_age_seconds = seconds.clamp(1, 86400) as i64;
         self
     }
 
@@ -355,8 +355,14 @@ pub fn router(state: ApiState) -> Router {
         .route("/health/ready", get(readiness))
         .route("/api/v1/capabilities", get(capabilities))
         .route("/api/v1/auth/status", get(auth_status))
-        .route("/api/v1/auth/setup", post(setup_admin))
-        .route("/api/v1/auth/login", post(login))
+        .route(
+            "/api/v1/auth/setup",
+            post(setup_admin).layer(DefaultBodyLimit::max(4 * 1024)),
+        )
+        .route(
+            "/api/v1/auth/login",
+            post(login).layer(DefaultBodyLimit::max(4 * 1024)),
+        )
         .merge(protected)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -1809,6 +1815,7 @@ fn connection_is_active(connection: &ConnectionRecord) -> bool {
 struct CollectorHealthResponse {
     schema_version: u16,
     generated_at: DateTime<Utc>,
+    fresh_until: Option<DateTime<Utc>>,
     total: usize,
     truncated: bool,
     data: Vec<CollectorTargetHealth>,
@@ -1875,7 +1882,7 @@ async fn collector_health(
     for health in &mut data {
         if health.next_attempt_at.is_some_and(|next_attempt_at| {
             now.signed_duration_since(next_attempt_at).num_seconds()
-                > state.freshness_max_age_seconds
+                >= state.freshness_max_age_seconds
         }) {
             health.status = "stale".into();
             health.evidence_availability = EvidenceAvailability::Stale;
@@ -1941,7 +1948,14 @@ async fn collector_health(
     data.truncate(limit);
     Ok(Json(CollectorHealthResponse {
         schema_version: 1,
-        generated_at: Utc::now(),
+        generated_at: now,
+        fresh_until: data
+            .iter()
+            .filter_map(|health| health.next_attempt_at.or(health.observed_at))
+            .filter_map(|at| {
+                at.checked_add_signed(chrono::Duration::seconds(state.freshness_max_age_seconds))
+            })
+            .min(),
         total,
         truncated,
         data,
@@ -2042,6 +2056,7 @@ async fn collection_runs(
 #[derive(Serialize)]
 struct MonitoringOverviewResponse {
     captured_at: DateTime<Utc>,
+    fresh_until: Option<DateTime<Utc>>,
     status: &'static str,
     evidence: MonitoringEvidenceMeta,
     summary: Option<MonitoringSummary>,
@@ -2241,6 +2256,7 @@ fn build_monitoring_overview(
     if latest_samples.is_empty() {
         return MonitoringOverviewResponse {
             captured_at,
+            fresh_until: None,
             status: "unknown",
             evidence: MonitoringEvidenceMeta {
                 schema_version: 1,
@@ -2328,7 +2344,7 @@ fn build_monitoring_overview(
             let age = captured_at
                 .signed_duration_since(sample.captured_at)
                 .num_seconds();
-            age < -30 || age > freshness_max_age_seconds
+            age < -30 || age >= freshness_max_age_seconds
         })
         .count();
     let observed_scope_count = latest_samples.len();
@@ -2377,7 +2393,7 @@ fn build_monitoring_overview(
                     .num_seconds();
                 if age < -30 {
                     "unknown"
-                } else if age > freshness_max_age_seconds {
+                } else if age >= freshness_max_age_seconds {
                     "stale"
                 } else {
                     health_status(
@@ -2404,6 +2420,11 @@ fn build_monitoring_overview(
 
     MonitoringOverviewResponse {
         captured_at,
+        fresh_until: as_of.and_then(|time| {
+            time.checked_add_signed(chrono::Duration::seconds(
+                freshness_max_age_seconds.min(86400),
+            ))
+        }),
         status,
         evidence: MonitoringEvidenceMeta {
             schema_version: 1,
@@ -2524,6 +2545,7 @@ struct TopQueryItem {
 #[derive(Serialize)]
 struct TopQueriesMeta {
     generated_at: DateTime<Utc>,
+    fresh_until: Option<DateTime<Utc>>,
     data_origin: &'static str,
     as_of: Option<DateTime<Utc>>,
     collection_as_of: Option<DateTime<Utc>>,
@@ -2702,6 +2724,25 @@ fn overall_query_result_state(states: &[TopQueryScopeState], data_is_empty: bool
     }
 }
 
+fn query_scope_fresh_until(scope: &TopQueryScopeState, max_age: i64) -> Option<DateTime<Utc>> {
+    if scope.availability != EvidenceAvailability::Available {
+        return None;
+    }
+    let collection_end = scope
+        .collection_as_of?
+        .checked_add_signed(chrono::Duration::seconds(max_age.min(86400)))?;
+    let Some(data_at) = scope.data_as_of else {
+        return Some(collection_end);
+    };
+    let allowance = scope
+        .window_start
+        .map(|start| (data_at - start).num_seconds().clamp(0, 86400))
+        .unwrap_or_default();
+    let data_end =
+        data_at.checked_add_signed(chrono::Duration::seconds(max_age.min(86400) + allowance))?;
+    Some(collection_end.min(data_end))
+}
+
 fn qualify_query_scope_freshness(
     states: &mut [TopQueryScopeState],
     generated_at: DateTime<Utc>,
@@ -2720,7 +2761,7 @@ fn qualify_query_scope_freshness(
             scope_state.coverage = blackbear_core_domain::EvidenceCoverage::Partial;
             scope_state.reason_code = Some("query_evidence_clock_skew".into());
             scope_state.result_state = "evidence_incomplete";
-        } else if collection_age_seconds > freshness_max_age_seconds {
+        } else if collection_age_seconds >= freshness_max_age_seconds {
             scope_state.availability = blackbear_core_domain::EvidenceAvailability::Stale;
             scope_state.coverage = blackbear_core_domain::EvidenceCoverage::Partial;
             scope_state.reason_code = Some("query_evidence_stale".into());
@@ -2759,7 +2800,7 @@ fn qualify_query_scope_freshness(
             scope_state.coverage = blackbear_core_domain::EvidenceCoverage::Partial;
             scope_state.reason_code = Some("query_source_data_clock_skew".into());
             scope_state.result_state = "evidence_incomplete";
-        } else if data_age_seconds > data_freshness_max_age_seconds {
+        } else if data_age_seconds >= data_freshness_max_age_seconds {
             scope_state.availability = blackbear_core_domain::EvidenceAvailability::Stale;
             scope_state.coverage = blackbear_core_domain::EvidenceCoverage::Partial;
             scope_state.reason_code = Some("query_source_data_stale".into());
@@ -3076,6 +3117,10 @@ async fn top_queries(
     Ok(Json(TopQueriesResponse {
         meta: TopQueriesMeta {
             generated_at,
+            fresh_until: scope_states
+                .iter()
+                .filter_map(|scope| query_scope_fresh_until(scope, state.freshness_max_age_seconds))
+                .min(),
             data_origin: if state.demo_mode {
                 "synthetic_demo"
             } else {
@@ -3170,6 +3215,11 @@ impl From<StoreError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code, message) = match &self {
+            Self::Auth(AuthError::AuthenticationBusy) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "authentication_busy",
+                "Too many authentication attempts; retry later",
+            ),
             Self::Unauthorized | Self::Auth(AuthError::InvalidCredentials) => (
                 StatusCode::UNAUTHORIZED,
                 "authentication_required",
@@ -3298,7 +3348,8 @@ impl IntoResponse for ApiError {
         if let Self::Auth(error) = &self {
             if !matches!(
                 error,
-                AuthError::InvalidCredentials
+                AuthError::AuthenticationBusy
+                    | AuthError::InvalidCredentials
                     | AuthError::InvalidUsername
                     | AuthError::InvalidPassword
                     | AuthError::AlreadyInitialized
@@ -3320,11 +3371,17 @@ impl IntoResponse for ApiError {
             tracing::error!(%error, "telemetry API request failed");
         }
 
-        (
+        let mut response = (
             status,
             Json(serde_json::json!({ "error": { "code": code, "message": message } })),
         )
-            .into_response()
+            .into_response();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("12"));
+        }
+        response
     }
 }
 
@@ -3349,6 +3406,72 @@ mod tests {
     use axum::{body::Body, http::Request};
     use blackbear_telemetry_store::InMemoryTelemetryRepository;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn public_authentication_limits_body_and_returns_retry_after() {
+        let auth = AuthService::open_in_memory().unwrap();
+        let app = router(ApiState::new(
+            Arc::new(InMemoryTelemetryRepository::default()),
+            auth,
+            false,
+        ));
+        let oversized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("x".repeat(4097)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        for _ in 0..5 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/auth/login")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            r#"{"username":"unknown-account","password":"synthetic password"}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"unknown-account","password":"synthetic password"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "12");
+        let live = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health/live")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(live.status(), StatusCode::OK);
+    }
 
     struct SuccessfulConnectionTester;
 
@@ -4348,6 +4471,31 @@ mod tests {
         assert!(response.evidence.results_may_be_stale);
         assert!(response.waits.is_empty());
         assert!(response.databases.is_empty());
+        assert!(response.fresh_until.is_none());
+    }
+
+    #[test]
+    fn query_deadline_uses_earlier_collection_or_source_expiry_and_expires_at_boundary() {
+        let now = Utc::now();
+        let mut states =
+            query_scope_states(&[query_evidence_fixture("resource-a", "poll", now, "epoch-a")]);
+        states[0].data_as_of = Some(now - chrono::Duration::seconds(100));
+        states[0].window_start = Some(now - chrono::Duration::seconds(160));
+        assert_eq!(
+            query_scope_fresh_until(&states[0], 180),
+            Some(now + chrono::Duration::seconds(140))
+        );
+        states[0].collection_as_of = Some(now - chrono::Duration::seconds(60));
+        assert_eq!(
+            query_scope_fresh_until(&states[0], 180),
+            Some(now + chrono::Duration::seconds(120))
+        );
+        qualify_query_scope_freshness(&mut states, now + chrono::Duration::seconds(120), 180, true);
+        assert_eq!(states[0].availability, EvidenceAvailability::Stale);
+        assert!(query_scope_fresh_until(&states[0], 180).is_none());
+        states[0].availability = EvidenceAvailability::Available;
+        states[0].collection_as_of = None;
+        assert!(query_scope_fresh_until(&states[0], 180).is_none());
     }
 
     #[test]
@@ -4444,6 +4592,32 @@ mod tests {
                 .any(|database| database.scope.instance_id == "resource-b"
                     && database.status == "stale")
         );
+    }
+
+    #[test]
+    fn monitoring_evidence_expires_at_the_exact_freshness_boundary() {
+        let now = Utc::now();
+        let response = build_monitoring_overview(
+            vec![
+                monitoring_fixture("still-fresh", now - chrono::Duration::seconds(179), 20.0),
+                monitoring_fixture("at-boundary", now - chrono::Duration::seconds(180), 20.0),
+            ],
+            Vec::new(),
+            180,
+            2,
+            false,
+            true,
+        );
+
+        assert_eq!(response.status, "stale");
+        assert_eq!(response.evidence.availability, EvidenceAvailability::Stale);
+        assert_eq!(response.evidence.stale_scope_count, 1);
+        assert!(response.databases.iter().any(|database| {
+            database.scope.instance_id == "still-fresh" && database.status == "healthy"
+        }));
+        assert!(response.databases.iter().any(|database| {
+            database.scope.instance_id == "at-boundary" && database.status == "stale"
+        }));
     }
 
     #[test]

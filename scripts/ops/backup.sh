@@ -42,7 +42,8 @@ outbox_volume="$(volume_id blackbear_outbox)"
 exports_volume="$(volume_id blackbear_exports)"
 clickhouse_volume="$(volume_id blackbear_clickhouse)"
 credential_volume="$(volume_id blackbear_credentials)"
-for volume in "$control_volume" "$outbox_volume" "$exports_volume" "$clickhouse_volume" "$credential_volume"; do
+config_volume="$(volume_id blackbear_config)"
+for volume in "$control_volume" "$outbox_volume" "$exports_volume" "$clickhouse_volume" "$credential_volume" "$config_volume"; do
   [[ -n "$volume" ]] || { echo "Expected Blackbear volume not found." >&2; exit 1; }
 done
 
@@ -62,6 +63,9 @@ configured_node_repository="${configured_node_repository:-ghcr.io/qwmxjk0/blackb
 configured_node_version="$(read_setting BLACKBEAR_VERSION)"
 [[ -n "$configured_node_version" ]] || { echo "BLACKBEAR_VERSION is required for a qualified backup." >&2; exit 1; }
 configured_node_reference="${configured_node_repository}:${configured_node_version}"
+config_file="$(read_setting BLACKBEAR_CONFIG_FILE)"
+config_file="${config_file:-./config/blackbear.toml}"
+[[ "$config_file" = /* ]] || config_file="$repo_dir/$config_file"
 configured_clickhouse_image_id="$(docker image inspect --format '{{.Id}}' "$configured_clickhouse_reference" 2>/dev/null || true)"
 configured_node_image_id="$(docker image inspect --format '{{.Id}}' "$configured_node_reference" 2>/dev/null || true)"
 [[ "$configured_clickhouse_image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Configured ClickHouse image is not available locally; pull/start it before backup." >&2; exit 1; }
@@ -82,6 +86,14 @@ clickhouse_image_id="$(docker inspect --format '{{.Image}}' "$clickhouse_contain
 node_container="$(docker compose ps --all --quiet blackbear-node | head -n 1)"
 [[ -n "$node_container" && "$(docker inspect --format '{{.State.Running}}' "$node_container")" == true ]] || {
   echo "Blackbear Node must be running for a qualified backup." >&2
+  exit 1
+}
+[[ "$(docker inspect --format '{{.State.Health.Status}}' "$node_container" 2>/dev/null || true)" == healthy ]] || {
+  echo "Blackbear Node must be healthy for a qualified backup." >&2
+  exit 1
+}
+docker exec "$node_container" blackbear-node --healthcheck >/dev/null 2>&1 || {
+  echo "Blackbear Node readiness check failed; backup did not enter maintenance." >&2
   exit 1
 }
 node_image_id="$(docker inspect --format '{{.Image}}' "$node_container")"
@@ -119,7 +131,18 @@ credential_active_key_id="${credential_active_key_id:-primary}"
 # byte-for-byte synchronized; comparison output is suppressed to avoid leaking
 # secret material.
 helper_image="${BLACKBEAR_BACKUP_HELPER_IMAGE:-alpine:3.21@sha256:48b0309ca019d89d40f670aa1bc06e426dc0931948452e8491e3d65087abc07d}"
-docker run --rm --user 0:0 \
+docker run --rm --network none --user 0:0 \
+  -v "$config_file:/source-config:ro" -v "$config_volume:/derived-config:ro" \
+  "$helper_image" sh -ec '
+    [ -f /source-config ] && [ ! -L /source-config ]
+    [ -f /derived-config/blackbear.toml ] && [ ! -L /derived-config/blackbear.toml ]
+    [ "$(find /derived-config -mindepth 1 -maxdepth 1 | wc -l)" -eq 1 ]
+    cmp -s /source-config /derived-config/blackbear.toml
+  ' || {
+    echo "Host configuration does not match the derived runtime configuration; run start.sh to synchronize it before backup." >&2
+    exit 1
+  }
+docker run --rm --network none --user 0:0 \
   -v "$credential_key_directory:/source:ro" -v "$credential_volume:/derived:ro" \
   "$helper_image" sh -ec '
     source_count=0
@@ -144,9 +167,14 @@ docker run --rm --user 0:0 \
   }
 
 was_running=()
-while IFS= read -r service; do
-  [[ -n "$service" ]] && was_running+=("$service")
-done < <(docker compose ps --services --status running)
+was_running_containers=()
+for service in clickhouse blackbear-node blackbear-web; do
+  service_container="$(docker compose ps --all --quiet "$service" | head -n 1)"
+  if [[ -n "$service_container" && "$(docker inspect --format '{{.State.Running}}' "$service_container" 2>/dev/null || true)" == true ]]; then
+    was_running+=("$service")
+    was_running_containers+=("$service_container")
+  fi
+done
 runtime_stop_started=false
 backup_complete=false
 finish() {
@@ -154,7 +182,31 @@ finish() {
   local restart_status=0
   trap - EXIT
   if [[ "$runtime_stop_started" == true && "$leave_stopped" != true && ${#was_running[@]} -gt 0 ]]; then
-    docker compose up -d --wait "${was_running[@]}" || restart_status=$?
+    # Restart the exact containers that entered maintenance. Compose start can
+    # also start an exited initializer whose one-shot private source no longer
+    # exists, or resolve changed tags/environment after the backup boundary.
+    if docker start "${was_running_containers[@]}" >/dev/null; then
+      restart_ready=false
+      for _attempt in {1..180}; do
+        restart_ready=true
+        for service_container in "${was_running_containers[@]}"; do
+          if [[ -z "$service_container" || "$(docker inspect --format '{{.State.Running}}' "$service_container" 2>/dev/null || true)" != true ]]; then
+            restart_ready=false
+            break
+          fi
+          service_health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$service_container" 2>/dev/null || true)"
+          if [[ -n "$service_health" && "$service_health" != healthy ]]; then
+            restart_ready=false
+            break
+          fi
+        done
+        [[ "$restart_ready" == true ]] && break
+        sleep 1
+      done
+      [[ "$restart_ready" == true ]] || restart_status=1
+    else
+      restart_status=$?
+    fi
   fi
   if [[ "$backup_complete" != true && -d "$backup_dir" ]]; then
     echo "Incomplete backup retained for diagnosis: $backup_dir" >&2
@@ -170,7 +222,7 @@ docker compose stop blackbear-web blackbear-node clickhouse
 
 archive_volume() {
   local volume="$1" name="$2"
-  docker run --rm --user 0:0 -v "$volume:/source:ro" -v "$backup_dir:/backup" "$helper_image" \
+  docker run --rm --network none --user 0:0 -v "$volume:/source:ro" -v "$backup_dir:/backup" "$helper_image" \
     sh -ec "tar -C /source -czf '/backup/$name.tar.gz' . && chmod 0600 '/backup/$name.tar.gz'"
 }
 archive_volume "$control_volume" control

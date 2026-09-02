@@ -26,6 +26,7 @@ jobs:
         id: registry
         run: echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -36,6 +37,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - run: cargo install cargo-audit --version 0.22.2 --locked
+      - run: cargo audit
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -43,10 +46,15 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - run: npm ci
         working-directory: web
+      - run: npm audit --audit-level=high
+        working-directory: web
       - run: npm run typecheck
         working-directory: web
       - run: npm run build
         working-directory: web
+      - run: npx playwright install --with-deps chromium
+        working-directory: web
+      - run: bash scripts/test/web-evidence.sh
 
   package-rc:
     needs: verify
@@ -122,6 +130,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: ./scripts/test/mssql-version-matrix.sh
@@ -151,6 +160,22 @@ jobs:
           BLACKBEAR_RELEASE_TEST_WEB_IMAGE: ghcr.io/${{ needs.verify.outputs.registry_owner }}/blackbear-web
           BLACKBEAR_RELEASE_TEST_IMAGE_VERSION: ${{ env.RC_TAG }}
         run: ./scripts/test/release-pack-smoke.sh
+      - name: Test HTTPS access, security headers, and secure sessions
+        env:
+          BLACKBEAR_RELEASE_TEST_TAG: ${{ github.ref_name }}
+          BLACKBEAR_RELEASE_TEST_ARCHIVE: ${{ github.workspace }}/dist/${{ env.RELEASE_ARCHIVE_NAME }}.tar.gz
+          BLACKBEAR_RELEASE_TEST_NODE_IMAGE: ghcr.io/${{ needs.verify.outputs.registry_owner }}/blackbear-node
+          BLACKBEAR_RELEASE_TEST_WEB_IMAGE: ghcr.io/${{ needs.verify.outputs.registry_owner }}/blackbear-web
+          BLACKBEAR_RELEASE_TEST_IMAGE_VERSION: ${{ env.RC_TAG }}
+        run: bash ./scripts/test/https-service-smoke.sh
+      - name: Test verified SQL Server TLS in the Linux application image
+        env:
+          BLACKBEAR_RELEASE_TEST_TAG: ${{ github.ref_name }}
+          BLACKBEAR_RELEASE_TEST_ARCHIVE: ${{ github.workspace }}/dist/${{ env.RELEASE_ARCHIVE_NAME }}.tar.gz
+          BLACKBEAR_RELEASE_TEST_NODE_IMAGE: ghcr.io/${{ needs.verify.outputs.registry_owner }}/blackbear-node
+          BLACKBEAR_RELEASE_TEST_WEB_IMAGE: ghcr.io/${{ needs.verify.outputs.registry_owner }}/blackbear-web
+          BLACKBEAR_RELEASE_TEST_IMAGE_VERSION: ${{ env.RC_TAG }}
+        run: python3 ./scripts/test/mssql-tls-fixture.py
       - name: Test backup, restore failure safety, and upgrade mechanics
         env:
           BLACKBEAR_RELEASE_TEST_TAG: ${{ github.ref_name }}
@@ -216,10 +241,54 @@ jobs:
           BLACKBEAR_E2E_SKIP_BUILD: "true"
         run: ./scripts/test/postgres-data-path.sh
 
+  image-security:
+    needs: [verify, images-rc]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        architecture: [amd64, arm64]
+        image: [blackbear-node, blackbear-web, clickhouse, credential-init]
+        include:
+          - image: clickhouse
+            reference: clickhouse/clickhouse-server:25.8@sha256:4d1c9bb8b6a62f47a5217931ce04f1274938fecb39d733d918de4cd38b421b25
+          - image: credential-init
+            reference: debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install checksum-pinned scanner
+        run: |
+          mkdir -p "$RUNNER_TEMP/trivy"
+          cd "$RUNNER_TEMP/trivy"
+          curl --fail --location --max-time 120 --output trivy.tar.gz https://github.com/aquasecurity/trivy/releases/download/v0.74.0/trivy_0.74.0_Linux-64bit.tar.gz
+          echo '2ae6fe3ee734b7fdf11335663e18c75ea12dccc76062f09f164a3b0f8be4371a  trivy.tar.gz' | sha256sum -c -
+          tar -xzf trivy.tar.gz trivy
+      - name: Reject unresolved High or Critical image findings
+        env:
+          IMAGE: ${{ matrix.reference || format('ghcr.io/{0}/{1}:{2}', needs.verify.outputs.registry_owner, matrix.image, env.RC_TAG) }}
+          PLATFORM: linux/${{ matrix.architecture }}
+        run: |
+          docker pull --platform "$PLATFORM" "$IMAGE"
+          "$RUNNER_TEMP/trivy/trivy" image --platform "$PLATFORM" --image-src docker --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --timeout 5m --format json --output image-security.json "$IMAGE"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: image-security-${{ matrix.image }}-${{ matrix.architecture }}
+          path: image-security.json
+          if-no-files-found: warn
+
   promote-semver:
     # v0.2.0 is the fresh-install baseline of this repository. Future upgrades
     # need a new immutable baseline-to-candidate gate before claiming support.
-    needs: [verify, postgres-matrix, mssql-matrix, release-pack-acceptance, mssql-data-path, postgres-data-path]
+    needs: [verify, postgres-matrix, mssql-matrix, release-pack-acceptance, mssql-data-path, postgres-data-path, image-security]
     runs-on: ubuntu-latest
     permissions:
       contents: read

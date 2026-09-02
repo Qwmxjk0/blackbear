@@ -51,26 +51,19 @@ live M3 evidence collectors are not implemented. PostgreSQL and SQL Server
 Query Analytics plus the five compiled custom-monitor templates use real native
 connector paths in non-demo mode.
 
-## Explore locally
+## Choose the installation mode
 
-Requirements:
+| Purpose | Command | Data and lifecycle |
+| --- | --- | --- |
+| Install a service for users | `./scripts/ops/trial.sh` | Docker Compose, persistent volumes, background services |
+| Develop the application | `./scripts/dev.sh` | Rust/Node.js on the host, synthetic demo, accounts lost on restart |
 
-- Rust 1.85 or newer
-- Node.js 24 or newer
-
-```bash
-git clone https://github.com/Qwmxjk0/blackbear.git
-cd blackbear
-npm --prefix web install
-./scripts/dev.sh
-```
-
-Open <http://127.0.0.1:5173>. On first launch, create the local administrator.
-Development mode loads synthetic evidence so every investigation view can be
-explored without connecting a real database.
-
-The API listens on <http://127.0.0.1:3000> and exposes liveness at
-<http://127.0.0.1:3000/health/live>.
+**Installing on an Ubuntu server? Start with the [service installation guide](docs/ubuntu-service.md),
+not the development commands.** The service uses the Preview build; production
+qualification is still incomplete. See [remote access and HTTPS](docs/remote-access.md)
+and [uninstall and cleanup](docs/uninstall.md) for its complete lifecycle.
+See the [v0.2.0 candidate validation report](docs/validation-v0.2.0.md) for executed
+tests and the remaining production gates.
 
 ## Run the self-hosted stack
 
@@ -115,6 +108,43 @@ available only after the tagged release workflow passes. Until then, use the
 source-based trial above. Preview limitations still apply; do not attach older
 deployment volumes to a fresh installation.
 
+## Development only: explore the synthetic demo
+
+Requirements for development outside Docker:
+
+- Rust **and Cargo** 1.85 or newer, available in your shell's `PATH`
+- Node.js **24 or newer**, with npm (Node.js 18 is not supported)
+- Native build tools; see the [Ubuntu setup guide](docs/ubuntu-development.md)
+
+Install these before installing web dependencies. If you use nvm, run
+`nvm install` and `nvm use` from the repository root to use the included `.nvmrc`.
+
+```bash
+git clone https://github.com/Qwmxjk0/blackbear.git
+cd blackbear
+./scripts/check-dev-requirements.sh
+npm --prefix web ci
+./scripts/dev.sh
+```
+
+Open <http://127.0.0.1:5173>. On first launch, create the local administrator.
+Development mode loads synthetic evidence so every investigation view can be
+explored without connecting a real database.
+
+The API listens on <http://127.0.0.1:3000> and exposes liveness at
+<http://127.0.0.1:3000/health/live>.
+
+`dev.sh` checks Rust/Cargo, Node.js, and npm before starting either service. npm
+also rejects unsupported Node.js versions during dependency installation.
+If Ubuntu is a remote development machine, use the
+[SSH tunnel instructions](docs/ubuntu-development.md#open-from-another-computer);
+`127.0.0.1` in your browser refers to the computer running that browser.
+
+For direct access from other computers, see [remote access and HTTPS](docs/remote-access.md).
+For stopping, removing, or cleaning an installation, see
+[uninstall and cleanup](docs/uninstall.md). Removing containers and permanently
+deleting data are separate operations.
+
 ## How it works
 
 ```text
@@ -153,7 +183,7 @@ builder.
 | Telemetry | ClickHouse repository and schema implemented |
 | Outage handling | Durable disk outbox, retry, and replay implemented |
 | Collector safety | CPU/concurrency and payload admission foundations implemented |
-| PostgreSQL collector | Persisted Node scheduling, fail-closed TLS modes, durable cumulative evidence, and reset-safe deltas tested on PostgreSQL 14–18; TLS fixture qualification remains |
+| PostgreSQL collector | Persisted Node scheduling, fail-closed TLS modes, durable cumulative evidence, and reset-safe deltas tested on PostgreSQL 14–18, including trusted TLS, refusal, hostname mismatch, unknown CA, expired certificates, caller cancellation, and privilege drift |
 | MySQL collector | Planned after the first connector contract stabilizes |
 | Microsoft SQL Server collector | Encrypted TDS, least-privilege Query Store, shared Node scheduler/durable pipeline, and real SQL Server 2019/2022/2025 matrix; Preview pending broader TLS, cancellation, topology, and soak qualification |
 | Custom table monitors | Five fixed PostgreSQL and constrained SQL Server templates with test-before-enable, exact evidence semantics, encrypted per-monitor credentials, history, RBAC, and audit |

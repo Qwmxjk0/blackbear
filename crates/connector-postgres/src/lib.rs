@@ -20,7 +20,9 @@ use blackbear_connector_sdk::{
 };
 use blackbear_core_domain::{DatabaseEngine, DatabaseScope};
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
+use tokio::task::JoinHandle;
+use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, Error as PostgresError};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
@@ -53,10 +55,50 @@ pub struct PostgresConnectionConfig {
     pub connect_timeout: Duration,
 }
 
+const DATABASE_OPERATION_LIMIT: Duration = Duration::from_secs(1);
+
 pub struct PostgresConnector {
-    client: Mutex<Option<Client>>,
+    client: Mutex<Option<OwnedSession>>,
     scope: DatabaseScope,
     discovery_timeout: Duration,
+}
+
+// Owning the driver is essential: dropping only Client can leave server work running.
+struct OwnedSession {
+    client: Client,
+    driver: JoinHandle<()>,
+}
+
+impl Drop for OwnedSession {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+// A canceled caller drops its checked-out session, even when the connector survives.
+// Reuse is allowed only after a completely successful operation.
+struct CheckedOutSession<'a> {
+    slot: MutexGuard<'a, Option<OwnedSession>>,
+    session: Option<OwnedSession>,
+}
+
+impl<'a> CheckedOutSession<'a> {
+    fn new(mut slot: MutexGuard<'a, Option<OwnedSession>>) -> Self {
+        let session = slot.take();
+        Self { slot, session }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut Client> {
+        self.session.as_mut().map(|session| &mut session.client)
+    }
+
+    fn take(&mut self) {
+        self.session.take();
+    }
+
+    fn restore(&mut self) {
+        *self.slot = self.session.take();
+    }
 }
 
 impl PostgresConnector {
@@ -64,6 +106,11 @@ impl PostgresConnector {
         scope: DatabaseScope,
         settings: PostgresConnectionConfig,
     ) -> Result<Self, ConnectorError> {
+        if scope.engine != DatabaseEngine::PostgreSql {
+            return Err(ConnectorError::Discovery(
+                "PostgresConnector requires a PostgreSQL database scope".into(),
+            ));
+        }
         let mut config = tokio_postgres::Config::new();
         let application_name = postgres_application_name(&scope.instance_id);
         if settings.tls_mode == PostgresTlsMode::Disable && !is_loopback_host(&settings.host) {
@@ -79,22 +126,24 @@ impl PostgresConnector {
             .user(&settings.username)
             .password(&settings.password)
             .application_name(&application_name)
+            .options("-c default_transaction_read_only=on -c statement_timeout=1000 -c lock_timeout=250 -c idle_in_transaction_session_timeout=1000 -c search_path=pg_catalog")
             .connect_timeout(settings.connect_timeout.max(Duration::from_millis(1)));
-        let client = match settings.tls_mode {
+        let connect_timeout = settings.connect_timeout.max(Duration::from_millis(1));
+        let (client, driver) = match settings.tls_mode {
             PostgresTlsMode::Disable => {
-                let (client, connection) = tokio::time::timeout(
-                    settings.connect_timeout,
-                    config.connect(tokio_postgres::NoTls),
-                )
-                .await
-                .map_err(|_| ConnectorError::Timeout)?
-                .map_err(|error| ConnectorError::Connection(safe_postgres_error(&error)))?;
-                tokio::spawn(async move {
+                config.ssl_mode(SslMode::Disable);
+                let (client, connection) =
+                    tokio::time::timeout(connect_timeout, config.connect(tokio_postgres::NoTls))
+                        .await
+                        .map_err(|_| ConnectorError::Timeout)?
+                        .map_err(|error| ConnectorError::Connection(safe_postgres_error(&error)))?;
+                let driver = tokio::spawn(async move {
                     let _ = connection.await;
                 });
-                client
+                (client, driver)
             }
             PostgresTlsMode::VerifyFull => {
+                config.ssl_mode(SslMode::Require);
                 let native = rustls_native_certs::load_native_certs();
                 if native.certs.is_empty() {
                     return Err(ConnectorError::Connection(
@@ -107,40 +156,51 @@ impl PostgresConnector {
                         ConnectorError::Connection("invalid native TLS root certificate".into())
                     })?;
                 }
-                let tls_config = rustls::ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth();
+                let tls_config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .map_err(|_| {
+                    ConnectorError::Connection("TLS protocol configuration failed".into())
+                })?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
                 let tls = MakeRustlsConnect::new(tls_config);
                 let (client, connection) =
-                    tokio::time::timeout(settings.connect_timeout, config.connect(tls))
+                    tokio::time::timeout(connect_timeout, config.connect(tls))
                         .await
                         .map_err(|_| ConnectorError::Timeout)?
                         .map_err(|error| ConnectorError::Connection(safe_postgres_error(&error)))?;
-                tokio::spawn(async move {
+                let driver = tokio::spawn(async move {
                     let _ = connection.await;
                 });
-                client
+                (client, driver)
             }
         };
-        Self::new(scope, client)
+        Self::new(scope, client, driver)
     }
 
-    pub fn new(scope: DatabaseScope, client: Client) -> Result<Self, ConnectorError> {
+    pub fn new(
+        scope: DatabaseScope,
+        client: Client,
+        driver: JoinHandle<()>,
+    ) -> Result<Self, ConnectorError> {
+        let session = OwnedSession { client, driver };
         if scope.engine != DatabaseEngine::PostgreSql {
             return Err(ConnectorError::Discovery(
                 "PostgresConnector requires a PostgreSQL database scope".into(),
             ));
         }
         Ok(Self {
-            client: Mutex::new(Some(client)),
+            client: Mutex::new(Some(session)),
             scope,
-            discovery_timeout: Duration::from_secs(10),
+            discovery_timeout: DATABASE_OPERATION_LIMIT,
         })
     }
 
     #[must_use]
     pub fn with_discovery_timeout(mut self, timeout: Duration) -> Self {
-        self.discovery_timeout = timeout.max(Duration::from_millis(1));
+        self.discovery_timeout = timeout.clamp(Duration::from_millis(1), DATABASE_OPERATION_LIMIT);
         self
     }
 
@@ -151,7 +211,12 @@ impl PostgresConnector {
         definition: &WindowedCountDefinition,
         expected_source_epoch: Option<&str>,
     ) -> Result<WindowedCountExecution, CountMonitorError> {
-        let mut guard = self.client.lock().await;
+        let mut guard = CheckedOutSession::new(
+            tokio::time::timeout(DATABASE_OPERATION_LIMIT, self.client.lock())
+                .await
+                .map_err(|_| CountMonitorError::Timeout)?,
+        );
+        let mut rolled_back = false;
         let result = {
             let client = guard.as_mut().ok_or(CountMonitorError::Database)?;
             tokio::time::timeout(
@@ -166,7 +231,18 @@ impl PostgresConnector {
                         definition,
                         expected_source_epoch,
                     )
-                    .await?;
+                    .await;
+                    let result = match result {
+                        Ok(result) => result,
+                        Err(error) => {
+                            transaction
+                                .rollback()
+                                .await
+                                .map_err(|_| CountMonitorError::Database)?;
+                            rolled_back = true;
+                            return Err(error);
+                        }
+                    };
                     transaction
                         .commit()
                         .await
@@ -177,12 +253,20 @@ impl PostgresConnector {
             .await
         };
         match result {
-            Ok(Ok(result)) => Ok(result),
+            Ok(Ok(result)) => {
+                guard.restore();
+                Ok(result)
+            }
             Ok(Err(CountMonitorError::Timeout)) | Err(_) => {
                 guard.take();
                 Err(CountMonitorError::Timeout)
             }
-            Ok(Err(error)) => Err(error),
+            Ok(Err(error)) => {
+                if rolled_back {
+                    guard.restore();
+                }
+                Err(error)
+            }
         }
     }
 
@@ -192,7 +276,12 @@ impl PostgresConnector {
         definition: &WindowedSumDefinition,
         expected_source_epoch: Option<&str>,
     ) -> Result<WindowedSumExecution, CountMonitorError> {
-        let mut guard = self.client.lock().await;
+        let mut guard = CheckedOutSession::new(
+            tokio::time::timeout(DATABASE_OPERATION_LIMIT, self.client.lock())
+                .await
+                .map_err(|_| CountMonitorError::Timeout)?,
+        );
+        let mut rolled_back = false;
         let result = {
             let client = guard.as_mut().ok_or(CountMonitorError::Database)?;
             tokio::time::timeout(
@@ -207,7 +296,18 @@ impl PostgresConnector {
                         definition,
                         expected_source_epoch,
                     )
-                    .await?;
+                    .await;
+                    let result = match result {
+                        Ok(result) => result,
+                        Err(error) => {
+                            transaction
+                                .rollback()
+                                .await
+                                .map_err(|_| CountMonitorError::Database)?;
+                            rolled_back = true;
+                            return Err(error);
+                        }
+                    };
                     transaction
                         .commit()
                         .await
@@ -218,12 +318,20 @@ impl PostgresConnector {
             .await
         };
         match result {
-            Ok(Ok(result)) => Ok(result),
+            Ok(Ok(result)) => {
+                guard.restore();
+                Ok(result)
+            }
             Ok(Err(CountMonitorError::Timeout)) | Err(_) => {
                 guard.take();
                 Err(CountMonitorError::Timeout)
             }
-            Ok(Err(error)) => Err(error),
+            Ok(Err(error)) => {
+                if rolled_back {
+                    guard.restore();
+                }
+                Err(error)
+            }
         }
     }
 
@@ -232,7 +340,12 @@ impl PostgresConnector {
         definition: &WindowedMissingRecordsDefinition,
         expected_source_epoch: Option<&str>,
     ) -> Result<WindowedMissingRecordsExecution, CountMonitorError> {
-        let mut guard = self.client.lock().await;
+        let mut guard = CheckedOutSession::new(
+            tokio::time::timeout(DATABASE_OPERATION_LIMIT, self.client.lock())
+                .await
+                .map_err(|_| CountMonitorError::Timeout)?,
+        );
+        let mut rolled_back = false;
         let result = {
             let client = guard.as_mut().ok_or(CountMonitorError::Database)?;
             tokio::time::timeout(
@@ -247,7 +360,18 @@ impl PostgresConnector {
                         definition,
                         expected_source_epoch,
                     )
-                    .await?;
+                    .await;
+                    let result = match result {
+                        Ok(result) => result,
+                        Err(error) => {
+                            transaction
+                                .rollback()
+                                .await
+                                .map_err(|_| CountMonitorError::Database)?;
+                            rolled_back = true;
+                            return Err(error);
+                        }
+                    };
                     transaction
                         .commit()
                         .await
@@ -257,7 +381,7 @@ impl PostgresConnector {
             )
             .await
         };
-        finish_custom_monitor_execution(&mut guard, result)
+        finish_custom_monitor_execution(&mut guard, result, rolled_back)
     }
 
     pub async fn execute_latest_record_age(
@@ -265,7 +389,12 @@ impl PostgresConnector {
         definition: &LatestRecordAgeDefinition,
         expected_source_epoch: Option<&str>,
     ) -> Result<LatestRecordAgeExecution, CountMonitorError> {
-        let mut guard = self.client.lock().await;
+        let mut guard = CheckedOutSession::new(
+            tokio::time::timeout(DATABASE_OPERATION_LIMIT, self.client.lock())
+                .await
+                .map_err(|_| CountMonitorError::Timeout)?,
+        );
+        let mut rolled_back = false;
         let result = {
             let client = guard.as_mut().ok_or(CountMonitorError::Database)?;
             tokio::time::timeout(
@@ -280,7 +409,18 @@ impl PostgresConnector {
                         definition,
                         expected_source_epoch,
                     )
-                    .await?;
+                    .await;
+                    let result = match result {
+                        Ok(result) => result,
+                        Err(error) => {
+                            transaction
+                                .rollback()
+                                .await
+                                .map_err(|_| CountMonitorError::Database)?;
+                            rolled_back = true;
+                            return Err(error);
+                        }
+                    };
                     transaction
                         .commit()
                         .await
@@ -290,7 +430,7 @@ impl PostgresConnector {
             )
             .await
         };
-        finish_custom_monitor_execution(&mut guard, result)
+        finish_custom_monitor_execution(&mut guard, result, rolled_back)
     }
 
     pub async fn execute_windowed_status_distribution(
@@ -298,7 +438,12 @@ impl PostgresConnector {
         definition: &WindowedStatusDistributionDefinition,
         expected_source_epoch: Option<&str>,
     ) -> Result<WindowedStatusDistributionExecution, CountMonitorError> {
-        let mut guard = self.client.lock().await;
+        let mut guard = CheckedOutSession::new(
+            tokio::time::timeout(DATABASE_OPERATION_LIMIT, self.client.lock())
+                .await
+                .map_err(|_| CountMonitorError::Timeout)?,
+        );
+        let mut rolled_back = false;
         let result = {
             let client = guard.as_mut().ok_or(CountMonitorError::Database)?;
             tokio::time::timeout(
@@ -313,7 +458,18 @@ impl PostgresConnector {
                         definition,
                         expected_source_epoch,
                     )
-                    .await?;
+                    .await;
+                    let result = match result {
+                        Ok(result) => result,
+                        Err(error) => {
+                            transaction
+                                .rollback()
+                                .await
+                                .map_err(|_| CountMonitorError::Database)?;
+                            rolled_back = true;
+                            return Err(error);
+                        }
+                    };
                     transaction
                         .commit()
                         .await
@@ -323,21 +479,30 @@ impl PostgresConnector {
             )
             .await
         };
-        finish_custom_monitor_execution(&mut guard, result)
+        finish_custom_monitor_execution(&mut guard, result, rolled_back)
     }
 }
 
 fn finish_custom_monitor_execution<T>(
-    guard: &mut Option<Client>,
+    guard: &mut CheckedOutSession<'_>,
     result: Result<Result<T, CountMonitorError>, tokio::time::error::Elapsed>,
+    rolled_back: bool,
 ) -> Result<T, CountMonitorError> {
     match result {
-        Ok(Ok(result)) => Ok(result),
+        Ok(Ok(result)) => {
+            guard.restore();
+            Ok(result)
+        }
         Ok(Err(CountMonitorError::Timeout)) | Err(_) => {
             guard.take();
             Err(CountMonitorError::Timeout)
         }
-        Ok(Err(error)) => Err(error),
+        Ok(Err(error)) => {
+            if rolled_back {
+                guard.restore();
+            }
+            Err(error)
+        }
     }
 }
 
@@ -368,7 +533,11 @@ impl Connector for PostgresConnector {
     }
 
     async fn discover(&self) -> Result<DiscoveryReport, ConnectorError> {
-        let mut guard = self.client.lock().await;
+        let mut guard = CheckedOutSession::new(
+            tokio::time::timeout(self.discovery_timeout, self.client.lock())
+                .await
+                .map_err(|_| ConnectorError::Timeout)?,
+        );
         let result = {
             let client = guard.as_mut().ok_or_else(|| {
                 ConnectorError::Connection("PostgreSQL connection is no longer usable".into())
@@ -380,7 +549,10 @@ impl Connector for PostgresConnector {
             .await
         };
         match result {
-            Ok(Ok(result)) => Ok(result.report),
+            Ok(Ok(result)) => {
+                guard.restore();
+                Ok(result.report)
+            }
             Ok(Err(ConnectorError::Timeout)) | Err(_) => {
                 guard.take();
                 Err(ConnectorError::Timeout)
@@ -393,14 +565,23 @@ impl Connector for PostgresConnector {
         &self,
         request: CollectionRequest,
     ) -> Result<CollectionBatch, ConnectorError> {
-        let deadline = request.deadline.max(Duration::from_millis(1));
+        let deadline = request
+            .deadline
+            .clamp(Duration::from_millis(1), DATABASE_OPERATION_LIMIT);
         let started = tokio::time::Instant::now();
-        let mut guard = self.client.lock().await;
+        let mut guard = CheckedOutSession::new(
+            tokio::time::timeout(deadline, self.client.lock())
+                .await
+                .map_err(|_| ConnectorError::Timeout)?,
+        );
+        let remaining = deadline
+            .saturating_sub(started.elapsed())
+            .max(Duration::from_millis(1));
         let result = {
             let client = guard.as_mut().ok_or_else(|| {
                 ConnectorError::Connection("PostgreSQL connection is no longer usable".into())
             })?;
-            tokio::time::timeout(deadline, async {
+            tokio::time::timeout(remaining, async {
                 let plan = discovery::discover(client, &self.scope).await?;
                 let mut request = request;
                 request.deadline = deadline
@@ -412,7 +593,10 @@ impl Connector for PostgresConnector {
             .await
         };
         match result {
-            Ok(Ok(batch)) => Ok(batch),
+            Ok(Ok(batch)) => {
+                guard.restore();
+                Ok(batch)
+            }
             Ok(Err(ConnectorError::Timeout)) | Err(_) => {
                 guard.take();
                 Err(ConnectorError::Timeout)

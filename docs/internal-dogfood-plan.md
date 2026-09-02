@@ -44,23 +44,89 @@ privilege is not approved.
 
 ## Rollout Rings
 
+### v0.2.0 Ring 1 entry gate — 2026-09-02
+
+The v0.2.0 candidate is a conditional-go only for a closed, non-production
+Ring 1 pilot. Before inviting pilot users, the deployment owner must record all
+of the following:
+
+- Candidate archive and internal checksums match. Record the resolved Linux
+  amd64 IDs/digests for Node, Web, ClickHouse, and credential-init; Node and Web
+  match the candidate application-image manifest, and the two supporting images
+  match their pinned Compose digests.
+- `preflight`, `doctor`, `smoke-test`, stop/start, retained-volume, and exact-image
+  checks pass on the pilot host after approved host patching and any required reboot.
+- A stable loopback Web port sits behind HTTPS trusted by every pilot browser.
+  Access is tested from the actual VPN/user network with secure session cookies;
+  VPN reachability alone does not replace TLS trust.
+- Security has platform-specific evidence and an image-specific disposition for
+  every deployed Linux amd64 runtime image. The root credential-init helper has
+  its own assessment and cannot inherit Node's disposition. Any exception is
+  named, signed, time-bounded, and limited to this closed non-production scope.
+- A DBA approves the effective collector ACL, inherited roles, ownership,
+  `PUBLIC` and default grants, connection limit, TLS CA/hostname, collection
+  interval, database-side overhead budget, `pg_hba.conf` or managed-service
+  equivalent, Node source IP/CIDR, and the approved authentication method. The
+  review records that PostgreSQL `pg_read_all_stats` has cluster-wide visibility
+  even when Blackbear filters stored evidence to one database.
+- Query text is disabled. Retention, CPU, memory, PID, connection, outbox, and
+  disk limits have abort thresholds and named daily reviewers.
+- A deployment authorization test uses at least two users and two resource
+  grants when multiple scopes exist. A restricted user cannot infer another
+  database or project through rows, totals, counts, errors, database-monitoring
+  status, scope inventory, caches, or exports. Configuration administration does
+  not implicitly grant query-evidence access.
+- A complete backup, host `config/blackbear.toml`, `.env` or equivalent secret
+  source, every keyring key referenced by the backup manifest, and the exact
+  images/manifest are copied to encrypted off-host storage. An isolated restore
+  is demonstrated, and rollback has a named owner.
+
+The seven-day observation begins after this entry gate. It is Ring 1 work and its
+exit criterion, not a prerequisite that prevents the pilot from collecting the
+representative pilot-workload evidence it is intended to produce. Measure seven
+elapsed days separately for each enrolled target, connector, and capability from
+the time it is enabled. Adding SQL Server or a custom monitor starts a separate
+clock. Changing an image, collector ACL, collection interval, TLS, retention or
+resource budget, or another relevant setting restarts the affected window.
+Advancement applies only to slices that completed their own window. Passing the
+applicable Ring 1 slices is mandatory before any selected-production, public, or
+customer pilot.
+
 ### Ring 0: Synthetic and Laboratory
 
 - Seeded demo plus disposable PostgreSQL and SQL Server instances
-- Load, lock, blocking, reset, failover, permission, and malformed-query fixtures
+- Load, lock, blocking, reset, transient reconnect/evidence-gap, permission, and
+  malformed-query fixtures; these do not qualify HA or database failover
 - No customer or company production data
 
 Exit: normalized QAN results, ACL tests, bounded collection, and uninstall pass.
 
 ### Ring 1: Internal Non-Production
 
-- One PostgreSQL and one SQL Server environment owned by cooperating DBAs
-- Query samples and raw SQL text disabled initially
+- Start with one PostgreSQL environment owned by a cooperating DBA; add one SQL
+  Server environment only after PostgreSQL completes at least 24 hours without
+  circuit-open, storage backpressure, unexplained evidence gaps, or a resource or
+  database-overhead threshold breach
+- Query Analytics only by default. SQL Server remains `Partial`; non-demo DPA,
+  live activity, waits, blocking, locks, CPU, memory, replication, and network-
+  workload database collectors and overview remain unsupported; this does not
+  refer to container healthchecks, `doctor`, or collector-status diagnostics
+- Do not create or enable a custom monitor unless it receives a separate ACL,
+  query-cost, and evidence-semantics review; enabling it starts its own seven-day
+  observation window
+- Query samples and raw SQL text remain disabled throughout the v0.2.0 Ring 1
+  pilot; this release has no supported production query-text toggle
 - Short retention and strict resource/connection budgets
 - Daily connector-health and database-overhead review
 
-Exit: seven days without unsafe load, secret leakage, unexplained gaps, or manual
-data repair.
+Exit for each target/capability slice: seven elapsed days without unsafe load,
+secret or query-text persistence, unexplained gaps, manual data repair, or
+sustained RSS or file-descriptor growth after warm-up. ClickHouse, outbox, backup,
+and other disk growth follows the declared retention/capacity model, stays below
+abort thresholds, and has no unexplained or unbounded growth. Database overhead
+stays inside its declared budget; restart, storage-outage replay, and restore
+complete without manual evidence repair; every gap has a typed reason. A rate
+with zero eligible scheduled runs is undefined, never zero percent.
 
 ### Ring 2: Selected Production Read-Only
 

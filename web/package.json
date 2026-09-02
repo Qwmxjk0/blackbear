@@ -3,6 +3,9 @@
   "private": true,
   "license": "AGPL-3.0-only",
   "repository": "https://github.com/Qwmxjk0/blackbear",
+  "engines": {
+    "node": ">=24"
+  },
   "workspaces": [
     "apps/*"
   ],

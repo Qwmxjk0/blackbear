@@ -48,6 +48,7 @@ use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
+    io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -58,10 +59,36 @@ use tracing_subscriber::EnvFilter;
 use zeroize::Zeroize;
 
 const CUSTOM_MONITOR_MAX_BATCH_BYTES: usize = 64 * 1024;
+const FILE_CONFIG_MAX_BYTES: u64 = 1024 * 1024;
+const CONTROL_SNAPSHOT_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 type CredentialKeyring = (String, Vec<(String, [u8; 32])>);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    let mut arguments = std::env::args().skip(1);
+    match arguments.next().as_deref() {
+        Some("--healthcheck") => {
+            return healthcheck(([127, 0, 0, 1], 3000).into()).await;
+        }
+        Some("--check-config") => {
+            Config::from_env()?;
+            return Ok(());
+        }
+        Some("--snapshot-control") => {
+            let source = arguments
+                .next()
+                .ok_or("--snapshot-control requires a source path")?;
+            let destination = arguments
+                .next()
+                .ok_or("--snapshot-control requires a destination path")?;
+            if arguments.next().is_some() {
+                return Err("--snapshot-control accepts exactly two paths".into());
+            }
+            snapshot_control_store(Path::new(&source), Path::new(&destination))?;
+            return Ok(());
+        }
+        _ => {}
+    }
     init_tracing();
     let config = Config::from_env()?;
     ensure_parent_directory(&config.control_database_path)?;
@@ -135,8 +162,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 collected = outcome.collected,
                 complete = outcome.complete,
                 source_epoch = ?outcome.source_epoch,
-                ?discovery,
                 "loaded demo query evidence"
+            );
+            tracing::debug!(
+                connector = connector_name,
+                ?discovery,
+                "demo discovery details"
             );
         }
         repository.insert_monitoring(demo_monitoring()).await?;
@@ -184,12 +215,118 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .with_database_session_gates(session_gates);
     let app = router(api_state);
     let listener = TcpListener::bind(config.bind_address).await?;
-    info!(address = %config.bind_address, demo_mode = config.demo_mode, "Blackbear node listening");
+    info!(
+        api_url = %format!("http://{}", config.bind_address),
+        demo_mode = config.demo_mode,
+        "Blackbear node listening (API only)"
+    );
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
+}
+
+fn snapshot_control_store(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
+    snapshot_control_store_with_limit(source, destination, CONTROL_SNAPSHOT_MAX_BYTES)
+}
+
+fn snapshot_control_store_with_limit(
+    source: &Path,
+    destination: &Path,
+    max_bytes: u64,
+) -> Result<(), Box<dyn Error>> {
+    use rusqlite::{Connection, OpenFlags, backup::Backup, backup::StepResult};
+
+    let source_metadata = std::fs::symlink_metadata(source)?;
+    if source_metadata.file_type().is_symlink() || !source_metadata.is_file() {
+        return Err("control snapshot source must be a regular file, not a symlink".into());
+    }
+    if source_metadata.len() > max_bytes {
+        return Err("control snapshot source exceeds the validation size limit".into());
+    }
+    if destination.exists() {
+        return Err("control snapshot destination must not already exist".into());
+    }
+
+    let source_connection = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let page_count: i64 = source_connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    let page_size: i64 = source_connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+    let page_size = u64::try_from(page_size).map_err(|_| "invalid SQLite page size")?;
+    let logical_bytes = u64::try_from(page_count)
+        .ok()
+        .and_then(|count| count.checked_mul(page_size))
+        .ok_or("control snapshot logical size is invalid")?;
+    if logical_bytes > max_bytes {
+        return Err("control snapshot logical size exceeds the validation size limit".into());
+    }
+    let mut destination_connection = Connection::open(destination)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    {
+        let backup = Backup::new(&source_connection, &mut destination_connection)?;
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err("control snapshot exceeded the 25 second validation limit".into());
+            }
+            match backup.step(64)? {
+                StepResult::Done => break,
+                StepResult::More => std::thread::sleep(std::time::Duration::from_millis(5)),
+                StepResult::Busy | StepResult::Locked => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                _ => return Err("control snapshot returned an unknown step result".into()),
+            }
+            let progress_pages = u64::try_from(backup.progress().pagecount)
+                .map_err(|_| "control snapshot page count is invalid")?;
+            let progress_bytes = progress_pages
+                .checked_mul(page_size)
+                .ok_or("control snapshot size overflow")?;
+            if progress_bytes > max_bytes {
+                return Err("control snapshot grew beyond the validation size limit".into());
+            }
+        }
+    }
+    let snapshot_metadata = std::fs::symlink_metadata(destination)?;
+    if !snapshot_metadata.is_file() || snapshot_metadata.len() > max_bytes {
+        return Err("control snapshot output is invalid or exceeds the size limit".into());
+    }
+    let quick_check: String =
+        destination_connection.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+    if quick_check != "ok" {
+        return Err("control snapshot failed SQLite quick_check".into());
+    }
+    let foreign_key_failures: i64 = destination_connection.query_row(
+        "SELECT COUNT(*) FROM pragma_foreign_key_check",
+        [],
+        |row| row.get(0),
+    )?;
+    if foreign_key_failures != 0 {
+        return Err("control snapshot failed SQLite foreign_key_check".into());
+    }
+    Ok(())
+}
+
+// Fixed loopback HTTP only: no proxy, redirect, credentials, config, or storage access.
+// Read only the status prefix so a response body cannot consume unbounded memory.
+async fn healthcheck(address: SocketAddr) -> Result<(), Box<dyn Error>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut stream = tokio::net::TcpStream::connect(address).await?;
+        stream
+            .write_all(
+                b"GET /health/ready HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        let mut status = [0; 13];
+        stream.read_exact(&mut status).await?;
+        Ok::<_, std::io::Error>(&status == b"HTTP/1.1 200 " || &status == b"HTTP/1.0 200 ")
+    })
+    .await;
+    if matches!(ready, Ok(Ok(true))) {
+        Ok(())
+    } else {
+        Err("Blackbear is not ready".into())
+    }
 }
 
 async fn run_database_scheduler(
@@ -2562,6 +2699,22 @@ impl Config {
                     .into(),
             );
         }
+        match telemetry_mode.as_str() {
+            "memory" => {}
+            "clickhouse" => {
+                let mut repository =
+                    ClickHouseTelemetryRepository::new(&telemetry_url, &telemetry_database)?
+                        .with_detail_retention_days(detail_retention_days)?;
+                if let Some(username) = &telemetry_username {
+                    let password = telemetry_password.as_ref().ok_or(
+                        "BLACKBEAR_TELEMETRY_PASSWORD is required when BLACKBEAR_TELEMETRY_USERNAME is set",
+                    )?;
+                    repository = repository.with_credentials(username, password)?;
+                }
+                drop(repository);
+            }
+            other => return Err(format!("unsupported telemetry mode: {other}").into()),
+        }
 
         Ok(Self {
             bind_address,
@@ -2689,7 +2842,9 @@ fn load_credential_keyring() -> Result<CredentialKeyring, Box<dyn Error>> {
     }
     #[cfg(unix)]
     validate_credential_path_mode(&directory, &directory_metadata, true)?;
-    let mut entries = std::fs::read_dir(&directory)?.collect::<Result<Vec<_>, _>>()?;
+    let mut entries = std::fs::read_dir(&directory)?
+        .take(5)
+        .collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(std::fs::DirEntry::file_name);
     if entries.is_empty() || entries.len() > 4 {
         return Err("credential keyring must contain between one and four key files".into());
@@ -2712,7 +2867,14 @@ fn load_credential_keyring() -> Result<CredentialKeyring, Box<dyn Error>> {
             .filter(|_| path.extension().and_then(|value| value.to_str()) == Some("key"))
             .ok_or("credential key files must use the <key-id>.key naming format")?
             .to_owned();
-        let mut encoded_key = std::fs::read_to_string(&path)?;
+        let mut encoded_key = String::new();
+        std::fs::File::open(&path)?
+            .take(257)
+            .read_to_string(&mut encoded_key)?;
+        if encoded_key.len() > 256 {
+            encoded_key.zeroize();
+            return Err("credential key file exceeds the bounded size".into());
+        }
         let key = AuthService::credential_key_from_hex(&encoded_key);
         encoded_key.zeroize();
         let key = key?;
@@ -2763,13 +2925,38 @@ fn load_file_config() -> Result<FileConfig, Box<dyn Error>> {
     let path = explicit
         .clone()
         .unwrap_or_else(|| PathBuf::from("config/blackbear.toml"));
-    if !path.exists() {
-        if explicit.is_some() {
+    load_file_config_at(&path, explicit.is_some())
+}
+
+fn load_file_config_at(path: &Path, required: bool) -> Result<FileConfig, Box<dyn Error>> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => {
+            return Ok(FileConfig::default());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(format!("configuration file does not exist: {}", path.display()).into());
         }
-        return Ok(FileConfig::default());
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(format!(
+            "configuration must be a regular file, not a symlink: {}",
+            path.display()
+        )
+        .into());
     }
-    Ok(toml::from_str(&std::fs::read_to_string(path)?)?)
+    if metadata.len() > FILE_CONFIG_MAX_BYTES {
+        return Err(format!("configuration exceeds the 1 MiB limit: {}", path.display()).into());
+    }
+    let mut contents = String::new();
+    std::fs::File::open(path)?
+        .take(FILE_CONFIG_MAX_BYTES + 1)
+        .read_to_string(&mut contents)?;
+    if contents.len() as u64 > FILE_CONFIG_MAX_BYTES {
+        return Err(format!("configuration exceeds the 1 MiB limit: {}", path.display()).into());
+    }
+    Ok(toml::from_str(&contents)?)
 }
 
 fn parse_bool(value: &str) -> bool {
@@ -3108,7 +3295,160 @@ fn demo_discovery(engine: &DatabaseEngine) -> DiscoveryReport {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn control_snapshot_includes_committed_wal_rows() {
+        let root = std::env::temp_dir().join(format!(
+            "blackbear-control-snapshot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("create snapshot test root");
+        let source = root.join("source.db");
+        let destination = root.join("destination.db");
+        let connection = rusqlite::Connection::open(&source).expect("open source");
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE sealed_fixture (id INTEGER PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO sealed_fixture(value) VALUES ('committed-in-wal');",
+            )
+            .expect("write WAL fixture");
+
+        super::snapshot_control_store(&source, &destination).expect("online snapshot");
+        let snapshot = rusqlite::Connection::open(&destination).expect("open snapshot");
+        let value: String = snapshot
+            .query_row("SELECT value FROM sealed_fixture WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .expect("read snapshotted row");
+        assert_eq!(value, "committed-in-wal");
+
+        drop(snapshot);
+        drop(connection);
+        std::fs::remove_dir_all(root).expect("remove snapshot test root");
+    }
+
+    #[test]
+    fn control_snapshot_rejects_logical_size_before_creating_destination() {
+        let root = std::env::temp_dir().join(format!(
+            "blackbear-control-snapshot-limit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("create snapshot limit root");
+        let source = root.join("source.db");
+        let destination = root.join("destination.db");
+        let connection = rusqlite::Connection::open(&source).expect("open source");
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE bounded_fixture (value BLOB NOT NULL);
+                 INSERT INTO bounded_fixture(value) VALUES (zeroblob(8192));",
+            )
+            .expect("write logical-size fixture");
+
+        let error = super::snapshot_control_store_with_limit(&source, &destination, 1024)
+            .expect_err("logical database over test limit must be rejected");
+        assert!(error.to_string().contains("size limit"));
+        assert!(!destination.exists());
+
+        drop(connection);
+        std::fs::remove_dir_all(root).expect("remove snapshot limit root");
+    }
+
+    #[tokio::test]
+    async fn healthcheck_accepts_only_ready_status_without_following_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (response, expected) in [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\n\r\n", true),
+            ("HTTP/1.1 503 Unavailable\r\n\r\n", false),
+            (
+                "HTTP/1.1 302 Found\r\nLocation: http://example.invalid\r\n\r\n",
+                false,
+            ),
+            ("HTTP/1.1 2000 invalid\r\n\r\n", false),
+            ("partial", false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 256];
+                let count = stream.read(&mut request).await.unwrap();
+                assert!(request[..count].starts_with(b"GET /health/ready HTTP/1.1\r\n"));
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+            assert_eq!(super::healthcheck(address).await.is_ok(), expected);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn healthcheck_times_out_a_peer_that_sends_no_status() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let check = tokio::spawn(async move { super::healthcheck(address).await.is_ok() });
+        let (_silent_peer, _) = listener.accept().await.unwrap();
+        assert!(
+            !tokio::time::timeout(std::time::Duration::from_secs(3), check)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+    }
+
     use super::*;
+
+    #[test]
+    fn file_config_read_is_regular_and_bounded() {
+        let root = std::env::temp_dir().join(format!(
+            "blackbear-config-bound-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir(&root).expect("fixture directory should exist");
+        let config = root.join("blackbear.toml");
+        std::fs::write(&config, "").expect("valid empty config should write");
+        load_file_config_at(&config, true).expect("bounded regular config should load");
+        std::fs::write(&config, vec![b'#'; FILE_CONFIG_MAX_BYTES as usize + 1])
+            .expect("oversized fixture should write");
+        let error = load_file_config_at(&config, true)
+            .err()
+            .expect("oversized config must fail");
+        assert!(error.to_string().contains("1 MiB limit"));
+        std::fs::remove_file(&config).expect("fixture config should remove");
+        std::fs::remove_dir(&root).expect("fixture directory should remove");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_config_rejects_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "blackbear-config-symlink-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir(&root).expect("fixture directory should exist");
+        let target = root.join("target.toml");
+        let link = root.join("blackbear.toml");
+        std::fs::write(&target, "").expect("target should write");
+        symlink(&target, &link).expect("symlink fixture should create");
+        let error = load_file_config_at(&link, true)
+            .err()
+            .expect("config symlink must fail");
+        assert!(error.to_string().contains("not a symlink"));
+        std::fs::remove_file(&link).expect("fixture link should remove");
+        std::fs::remove_file(&target).expect("fixture target should remove");
+        std::fs::remove_dir(&root).expect("fixture directory should remove");
+    }
 
     #[cfg(unix)]
     #[test]

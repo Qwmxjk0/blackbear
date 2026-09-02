@@ -82,20 +82,23 @@ BLACKBEAR_CREDENTIAL_KEY_DIRECTORY=./secrets/credentials
 BLACKBEAR_CREDENTIAL_ACTIVE_KEY_ID=primary
 ```
 
-The standard Compose file reads the host-owned keyring through a one-shot init
-container, copies it into an owner-only Docker-managed volume for Node UID
-`10001`, and mounts that derived volume read-only into the Node. This preserves
+The standard Compose file reads the host-owned configuration and keyring through
+a network-disabled one-shot init container, copies them into separate owner-only
+Docker-managed volumes for Node UID `10001`, and mounts those derived volumes
+read-only into Node. This preserves
 `0700`/`0400` host isolation on Linux without making the runtime container root.
 Database passwords entered in the UI are authenticated-encrypted before SQLite
 is written and are never returned by the API. Back up the host keyring
-separately from the control database, but always restore them as a matching
+separately from the control database. Back up `config/blackbear.toml` as well,
+and always restore the configuration, keyring, and control database as a matching
 pair; the Docker-managed copy is replaceable and is not the backup source. A
 missing or wrong referenced key prevents startup by design. Legacy `env:`
 references remain supported for migration.
 
-Always use `./scripts/ops/start.sh` after adding, restoring, or removing a key.
-It runs a fresh one-shot sync container and force-recreates the Node; plain
-`docker compose restart` does not refresh the Docker-managed key copy.
+Always use `./scripts/ops/start.sh` after changing configuration or adding,
+restoring, or removing a key. It runs a fresh one-shot sync container and
+force-recreates Node; plain `docker compose restart` refreshes neither derived
+copy.
 
 ```bash
 ./scripts/ops/start.sh
@@ -117,13 +120,15 @@ A new connection is `pending` and is not scheduled. Open its configuration,
 select **Test connection**, review the detected version and capability states,
 then select **Enable collection**. M1 enables PostgreSQL only when engine support
 is Supported/Preview, statement statistics are available, and the role passes
-the least-privilege check (no dangerous role attributes and a connection limit
-of at most 2). A failed or restricted test remains pending and does not start
+the collector-role check (no dangerous role attributes; direct membership only
+in `pg_read_all_stats`, without admin option; effective statistics access; and
+a connection limit of 1–2). This check is not a complete ACL audit: a DBA must
+also review application grants, ownership, PUBLIC, and default privileges. A failed or restricted test remains pending and does not start
 background polling. A disabled connection must pass a new test before it can be
 enabled again.
 
 After changing deployment settings in `.env` or changing the credential
-keyring, use the supported start workflow so the key copy and Node are both
+keyring, use the supported start workflow so the config/key copies and Node are
 refreshed. Rotating a database credential in the console does not require a
 container restart.
 
